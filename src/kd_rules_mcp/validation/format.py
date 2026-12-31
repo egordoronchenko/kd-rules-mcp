@@ -58,6 +58,11 @@
 кладут код в `ПравилоКонвертации` (БСП:5546, БСП:5353) и резолвят его в `ОпределитьПКОПоПараметрам`
 (БСП:13316), параметр — в `ПередатьОдинПараметрВПриемник` (БСП:17809). Пустой код ссылки
 висячей ссылкой не считается.
+
+Группа ПКС внутри группы — ошибка: `ЗагрузитьПКГС` начала вложенной не разбирает и выходит на первом
+же конце `Группа` (БСП:5230), а `ЗагрузитьСвойства` не отличает конец внешней от начала новой
+(БСП:5512) и читает в неё дальше, хоть за границу своего ПКО. Остальные проверки берут структуру
+файла как написана.
 """
 
 from collections.abc import Callable, Mapping
@@ -67,6 +72,7 @@ from enum import Enum
 from lxml import etree
 
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules, RulesDocument, rule_code
+from kd_rules_mcp.validation import pks_export
 from kd_rules_mcp.validation.address import TITLES, pks_address, rule_address, walk_pks
 from kd_rules_mcp.validation.report import ValidationReport
 
@@ -76,6 +82,7 @@ REQUIRED = "format.required"
 DUPLICATE_CODE = "format.duplicate_code"
 DUPLICATE_NAME = "format.duplicate_name"
 DANGLING_REF = "format.dangling_ref"
+NESTED_GROUP = "format.nested_group"
 
 _EXCHANGE = "КонвертацияОбъектовИнформационныхБаз/Ext/ObjectModule.bsl"
 _REGISTER = "ЗагрузкаПравилРегистрацииОбъектов/Ext/ObjectModule.bsl"
@@ -308,6 +315,9 @@ def _check_exchange(document: ExchangeRules, report: ValidationReport) -> None:
     parameters = _rules(root, "Параметры")
     processors = _rules(root, "Обработки")
 
+    for address in pks_export.nested_groups(document):
+        text = pks_export.NESTED_GROUP
+        report.error(NESTED_GROUP, address, f"{text[0].upper()}{text[1:]}: разнесите группы")
     for node in pko:
         _require_tag(report, node, "Код", "правило нельзя найти по коду")
         _require_tag(

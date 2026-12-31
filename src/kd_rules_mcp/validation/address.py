@@ -60,6 +60,15 @@ def side_name(node: Node, side: str) -> str:
     return str(child.attrs.get("Имя", "")) if child is not None else ""
 
 
+def side_kind(node: Node, side: str) -> str:
+    """Вид свойства на стороне (`ТабличнаяЧасть`, `НаборДвижений…`); пусто — вид не задан.
+
+    БСП снимает у атрибута пробелы только справа (БСП:4260-4264).
+    """
+    child = node.child(side)
+    return str(child.attrs.get("Вид", "")).rstrip() if child is not None else ""
+
+
 def pks_base_segment(node: Node, index: int) -> str:
     """Звено без квалификатора.
 

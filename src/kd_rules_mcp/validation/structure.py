@@ -21,6 +21,7 @@ from kd_rules_mcp.validation.address import (
     pro_addresses,
     pro_loaded,
     rule_address,
+    side_kind,
     side_name,
 )
 from kd_rules_mcp.validation.call_graph import PKO_HANDLERS as PKO_HANDLERS
@@ -402,7 +403,7 @@ def _resolve_side(
     name = side_name(node, side)
     if obj is None or structure is None or not name:
         return None
-    group_kind = _side_kind(node, side) if node.is_group else ""
+    group_kind = side_kind(node, side) if node.is_group else ""
     full_path = f"{prefix}{name}"
     prop = structure.find(obj, full_path, parent_kind, group_kind)
     return prop, full_path, group_kind, obj.type_name
@@ -442,12 +443,6 @@ def _check_pks_sides(
     return found
 
 
-def _side_kind(node: Node, side: str) -> str:
-    """Вид свойства на стороне (`ТабличнаяЧасть`, `НаборДвижений…`); пусто — вид не задан."""
-    child = node.child(side)
-    return str(child.attrs.get("Вид", "")) if child is not None else ""
-
-
 def is_plain_group(group: Node) -> bool:
     """Простая группировка: исполнитель выгружает её ПКС так, будто группы нет.
 
@@ -455,7 +450,7 @@ def is_plain_group(group: Node) -> bool:
     справочник и наборы записей — коллекции, всё остальное — `ВыгрузитьСвойства` с тем же
     источником и тем же узлом (БСП:11656). Имена и сторона источника на это не влияют.
     """
-    kind = _side_kind(group, TARGET)
+    kind = side_kind(group, TARGET)
     return kind not in _COLLECTION_KINDS and "НаборДвижений" not in kind
 
 
@@ -505,7 +500,7 @@ def _source_named_by_target(group: Node) -> bool:
     """
     return not (
         side_name(group, SOURCE)
-        or _side_kind(group, SOURCE)
+        or side_kind(group, SOURCE)
         or group.get("ПередОбработкойВыгрузки")
         or group.get("ПолучитьИзВходящихДанных") is True
     )

@@ -80,6 +80,87 @@ def test_parameter_not_passed(properties: str) -> None:
     assert _checks(_rules(_SEARCH, properties)) == [(PARAM_NOT_PASSED, Level.WARNING)]
 
 
+def _simple_with_parameter(
+    handler: str,
+    *,
+    kind: str = "Строка",
+    target: str = 'Имя="Зона"',
+    attrs: str = ' Поиск="true"',
+    code: str = "1",
+    parameter: str = "ТехПараметр1",
+    view: str = "Реквизит",
+) -> str:
+    return (
+        f'<Свойство{attrs}><Код>{code}</Код><Источник Имя="Зона" Вид="Реквизит" Тип="{kind}"/>'
+        f'<Приемник {target} Вид="{view}" Тип="{kind}"/>{handler}'
+        f"<ИмяПараметраДляПередачи>{parameter}</ИмяПараметраДляПередачи></Свойство>"
+    )
+
+
+def test_simple_property_with_parameter_is_a_field() -> None:
+    """Простой тип уходит реквизитом, параметра в сообщении нет (БСП:5474-5480, 8043-8050)."""
+    search = 'А = ПараметрыОбъекта["ТехПараметр1"]; СтрокаИменСвойствПоиска = "Зона";'
+    rules = _rules(search, _simple_with_parameter(""))
+    assert _checks(rules) == [(PARAM_NOT_PASSED, Level.WARNING)]
+    assert NAME_NOT_SEARCH_PROP not in [i.check for i in check_search_objects(rules).issues]
+    # Комментарий в обработчике возвращает обычную выгрузку, и уходит параметр (БСП:5405-5415).
+    rules = _rules(search, _simple_with_parameter("<ПередВыгрузкой>// тест</ПередВыгрузкой>"))
+    assert _checks(rules) == []
+    assert NAME_NOT_SEARCH_PROP in [i.check for i in check_search_objects(rules).issues]
+
+
+def test_simple_property_without_target_name_is_not_a_parameter() -> None:
+    """Упрощённая выгрузка имя приёмника не проверяет (БСП:12197-12206)."""
+    search = 'А = ПараметрыОбъекта["ТехПараметр1"];'
+    rules = _rules(search, _simple_with_parameter("", target=""))
+    assert _checks(rules) == [(PARAM_NOT_PASSED, Level.WARNING)]
+
+
+@pytest.mark.parametrize(
+    ("kind", "sent"), [("Строка", False), ("Строка ", False), (" Строка", True), ("строка", True)]
+)
+def test_simple_type_is_compared_exactly(kind: str, sent: bool) -> None:
+    """Регистр важен, пробелы сняты только справа (БСП:4262, 5479-5480)."""
+    rules = _rules('А = ПараметрыОбъекта["ТехПараметр1"];', _simple_with_parameter("", kind=kind))
+    assert _checks(rules) == ([] if sent else [(PARAM_NOT_PASSED, Level.WARNING)])
+
+
+@pytest.mark.parametrize("attrs", [' Обязательное="true"', ""])
+def test_required_parameter_reaches_search(attrs: str) -> None:
+    """`Обязательное` ведёт в ту же таблицу поиска, что и `Поиск` (БСП:5340-5352)."""
+    parameter = _simple_with_parameter("<ПередВыгрузкой>А = 1;</ПередВыгрузкой>", attrs=attrs)
+    found = _checks(_rules('А = ПараметрыОбъекта["ТехПараметр1"];', parameter))
+    assert found == ([] if attrs else [(PARAM_NOT_IN_SEARCH, Level.WARNING)])
+
+
+_UID = "{УникальныйИдентификатор}"
+
+
+@pytest.mark.parametrize(
+    ("code", "view", "sent"),
+    [("1", "Реквизит", True), (_UID, "Реквизит", False), ("1", "ВидыСубконтоСчета", False)],
+)
+def test_special_property_does_not_send_parameter(code: str, view: str, sent: bool) -> None:
+    """UUID источника и субконто уходят до ветки с именем параметра (БСП:12246-12267, 12323)."""
+    search = 'А = ПараметрыОбъекта["ТехПараметр1"]; СтрокаИменСвойствПоиска = "Зона";'
+    handler = "<ПередВыгрузкой>А = 1;</ПередВыгрузкой>"
+    rules = _rules(search, _simple_with_parameter(handler, code=code, view=view))
+    assert _checks(rules) == ([] if sent else [(PARAM_NOT_PASSED, Level.WARNING)])
+    found = [issue.check for issue in check_search_objects(rules).issues]
+    assert NAME_NOT_SEARCH_PROP in found
+
+
+@pytest.mark.parametrize(
+    ("written", "read", "sent"),
+    [(" А", "А", False), (" А", " А", True), ("А ", "А", True)],
+)
+def test_parameter_name_keeps_leading_space(written: str, read: str, sent: bool) -> None:
+    """Пробелы сняты только справа (БСП:4336-4352)."""
+    parameter = _simple_with_parameter("<ПередВыгрузкой>А = 1;</ПередВыгрузкой>", parameter=written)
+    found = _checks(_rules(f'А = ПараметрыОбъекта["{read}"];', parameter))
+    assert found == ([] if sent else [(PARAM_NOT_PASSED, Level.WARNING)])
+
+
 def test_get_method_and_no_handler() -> None:
     search = 'Вид = ПараметрыОбъекта.Получить("ТехПараметр1");'
     assert _checks(_rules(search, _parameter("ТехПараметр1"))) == [

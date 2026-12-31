@@ -45,6 +45,12 @@ from kd_rules_mcp.console import utf8_stdout
 from kd_rules_mcp.ed.canonical import canonicalize
 from kd_rules_mcp.ed.diff import compare_models
 from kd_rules_mcp.ed.errors import EdFormatError, EdReadError, EdResourceLimitError
+from kd_rules_mcp.ed.kd3_loader import (
+    algorithm_routines,
+    loader_directions,
+    loading_break,
+    renamed_entities,
+)
 from kd_rules_mcp.ed.model import EdDocument, Routine
 from kd_rules_mcp.ed.reader import read_manager_text
 from kd_rules_mcp.ed.schema.model import EdSchema, QName, SchemaPackage, SchemaType
@@ -114,17 +120,35 @@ def mask(text: str) -> str:
 
 
 def predict_losses(document: EdDocument) -> list[str]:
-    """Прогноз только unknown_routine; неизвестная строка ПКО не означает потерю процедуры.
+    """Нераспознанные процедуры вне алгоритмов и процедуры ПКО, которые КД 3 не выведет.
 
-    Эталон: reference/kd3-cfg/DataProcessors/ЗагрузкаМодуляМенеджера/Ext/ManagerModule.bsl:815-823;
-    уточнение исполнением: docs/plans/evals/2026-10-05-kd3-roundtrip.md, шаг 5.
+    Второе — обработчики направлений, которых нет у ПКО после загрузки, ПКО без направления и ПКО
+    с именем, которое КД 3 запомнит иначе. Что посчитать нельзя, называет `prediction_gaps`. Не
+    предсказываются потери по другим причинам: обработчик выше своего ПКО или с пустым телом,
+    обработчик без ПКО, своя процедура вне алгоритмов.
+
+    Эталон: reference/kd3-cfg/DataProcessors/ЗагрузкаМодуляМенеджера/Ext/ManagerModule.bsl:815-823,
+    2309-2327 и 2346-2383; docs/plans/evals/2026-10-05-kd3-roundtrip.md, шаг 5.
     """
     spans = {u.span for u in document.unknown if u.reason == "unknown_routine"}
-    return [
-        r.name
-        for r in document.routines
-        if r.span in spans and "алгоритмы" not in {name.casefold() for name in r.regions}
+    algorithms = algorithm_routines(document)
+    lost = {r.name for r in document.routines if r.span in spans and r.entity_id not in algorithms}
+    for item in loader_directions(document):
+        lost.update(item.lost_routines)
+    return [routine.name for routine in document.routines if routine.name in lost]
+
+
+def prediction_gaps(document: EdDocument) -> list[str]:
+    """Почему список потерь неполон: пустой прогноз при непустом ответе — не «потерь нет»."""
+    broken = loading_break(document)
+    if broken is not None:
+        return [broken]
+    gaps = [
+        f"ПКО «{item.pko.name}»: {item.loader_reason}"
+        for item in loader_directions(document)
+        if item.loader is None
     ]
+    return gaps + renamed_entities(document)
 
 
 @dataclass(frozen=True)
@@ -941,13 +965,18 @@ def _execute(args: argparse.Namespace) -> tuple[str, dict[str, Any] | None]:
             submitted = render(model, mode).data
             say(f"ПИСАТЕЛЬ {mode}")
         predicted = predict_losses(document)
-        say("ПРОГНОЗ потерянные процедуры: " + (", ".join(predicted) or "нет"))
+        gaps = prediction_gaps(document)
+        for gap in gaps:
+            say("ПРОГНОЗ НЕПОЛОН " + gap)
+        empty = "не определены" if gaps else "нет"
+        say("ПРОГНОЗ потерянные процедуры: " + (", ".join(predicted) or empty))
         if args.dry_run:
             say("РЕЖИМ прогноз без базы; текст и состав после КД 3 не проверены")
-            status = "РАЗЛИЧИЯ" if predicted else "OK"
+            status = "ПРОГНОЗ НЕПОЛОН" if gaps else "РАЗЛИЧИЯ" if predicted else "OK"
             return status, {
                 "dry_run": True,
                 "predicted_losses": predicted,
+                "prediction_gaps": gaps,
                 "reader_original": document.counts,
                 "via_writer": args.via_writer,
                 "base_checked": False,

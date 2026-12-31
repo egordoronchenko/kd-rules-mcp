@@ -335,6 +335,43 @@ def test_pkpd_v3_preamble_partial_is_unknown():
     assert "pkpd_preamble" in unknown(read(text))
 
 
+def short_preamble() -> str:
+    """Модуль КД 3.1.6.18 без условий применения: строк о параметре сеанса в преамбуле нет."""
+    start = V3.index("    ПараметрСеанса_ВспомогательныеДанныеED = Неопределено;")
+    tail = "    КонецЕсли;\n"
+    return V3[:start] + "\n" + V3[V3.index(tail, start) + len(tail) :]
+
+
+def test_pkpd_v3_short_preamble_is_generator_form():
+    # reference/kd3-cfg-3.1.6.18/DataProcessors/ВыгрузкаМодуля/Ext/ObjectModule.bsl:1034-1052.
+    text = short_preamble()
+    assert "ПараметрСеанса" not in text
+    doc = read(text)
+    assert [rule.name for rule in doc.pkpd] == ["Статусы"]
+    assert unknown(doc) == [] and doc.parse_status.value == "complete"
+
+
+def test_pkpd_v3_short_preamble_alone_is_complete():
+    text = short_preamble()
+    start = text.index("    Если УсловиеПримененияВыполняется")
+    doc = read(text[:start] + text[text.index("КонецПроцедуры", start) :])
+    assert doc.pkpd == () and doc.parse_status.value == "complete"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    НаправлениеОбмена = КомпонентыОбмена.НаправлениеОбмена;\n",
+        "    ВерсияФорматаОбмена = КомпонентыОбмена.ВерсияФорматаОбмена;\n",
+    ],
+)
+def test_pkpd_v3_short_preamble_partial_is_unknown(line):
+    text = short_preamble()
+    start = text.index("Процедура ЗаполнитьПравилаКонвертацииПредопределенныхДанных")
+    doc = read(text[:start] + text[start:].replace(line, "", 1))
+    assert "pkpd_preamble" in unknown(doc)
+
+
 def test_pkpd_v3_preamble_in_v2_is_unknown():
     preamble = V3[V3.index("Процедура ЗаполнитьПравилаКонвертацииПредопределенныхДанных") :]
     preamble = preamble[

@@ -1490,8 +1490,10 @@ def test_manager_primitive_validation_and_ranges_preserve_reader_contract(writer
     ranges = [i for i in report["issues"]["items"] if i["check"] == "ed.schema.value_range"]
     assert len(ranges) == 1 and "20" in ranges[0]["message"] and "10" in ranges[0]["message"]
     assert ranges[0]["level"] == "предупреждение"
-    assert report["summary"].get("info", 0) == 2 and report["summary"]["warnings"] == 1
+    # ПКО обоих направлений вызвано в двух ветках — загрузчик КД 3 возьмёт первую.
+    assert report["summary"].get("info", 0) == 3 and report["summary"]["warnings"] == 1
     assert {i["check"] for i in report["issues"]["items"] if i["level"] == "info"} == {
+        "ed.kd3.loader_direction",
         "ed.plan.content_unchecked",
         "ed.plan.registration_unchecked",
     }
@@ -1514,7 +1516,7 @@ def test_manager_primitive_validation_and_ranges_preserve_reader_contract(writer
     )
     regular = service.ed_open(str(source))
     ordinary_report = service.ed_validate(regular["project_id"], **inputs)
-    assert not ordinary_report["issues"]["items"]
+    assert [i["check"] for i in ordinary_report["issues"]["items"]] == ["ed.kd3.loader_direction"]
 
 
 def test_manager_skipped_type_explains_conversion_action(writer_setup):

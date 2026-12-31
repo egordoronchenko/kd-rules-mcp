@@ -25,10 +25,30 @@ _KINDS = {
 _EMPTY_UUID = "00000000-0000-0000-0000-000000000000"
 _EMPTY_DATE = "0001-01-01T00:00:00"
 _ENUM = "Перечисление."
-
-# Перевод имени значения перечисления источника: (тип, имя) → имена в приёмнике.
-EnumMap = Mapping[tuple[str, str], frozenset[str]]
 Key = tuple[tuple[str, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EnumRule:
+    """Переводы одного ПКО.
+
+    `values`: имя значения источника в `casefold()` → имя в приёмнике, `""` — пусто.
+    `source_type` — `Перечисление.Имя`, как тип ячейки. `handler` — у ПКО есть `ПередВыгрузкой`.
+    """
+
+    values: Mapping[str, str]
+    to_enum: bool
+    source_type: str
+    handler: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EnumRules:
+    """Правило колонки: явный код ПКС или неявный выбор по типу значения."""
+
+    explicit: bool
+    rule: EnumRule | None
+    by_type: Mapping[str, EnumRule]
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,17 +161,75 @@ def parse_side(payload: dict[str, Any], max_rows: int) -> Side:
     return Side(tuple(columns), count, tuple(parsed), read_at)
 
 
-def compare_cells(source: Cell, target: Cell, enums: EnumMap) -> tuple[str, str] | None:
+def _chosen_rule(cell: Cell, rules: EnumRules) -> EnumRule | None:
+    if rules.explicit:
+        return rules.rule
+    return rules.by_type.get(cell.type.casefold())
+
+
+def _unconfirmed(source: Cell, target: Cell, reason: str) -> tuple[str, str]:
+    """Совпавшие имена без перевода — `uncertain`; иначе `different`. Причина не `value`."""
+    if not target.empty and str(source.value).casefold() == str(target.value).casefold():
+        return "uncertain", reason
+    return "different", reason
+
+
+def _translation(cell: Cell, rules: EnumRules) -> tuple[str | None, str]:
+    """Имя в приёмнике или `None` с причиной; пустая причина — сверять как без правила."""
+    rule = _chosen_rule(cell, rules)
+    if rule is None:
+        # Явного кода нет в файле — `Правила[ИмяПКО]` вызывает исключение (БСП:12340); для типа нет
+        # ПКО — свойство не выгружается (БСП:12493–12495).
+        return None, "no_rule"
+    same_type = not rules.explicit or cell.type.casefold() == rule.source_type.casefold()
+    translated = rule.values.get(str(cell.value).casefold()) if same_type else None
+    if translated is not None:
+        return translated, ""
+    # Не нашли, и приёмник не перечисление — штатная выгрузка (БСП:736–738).
+    if not rule.to_enum:
+        return None, ""
+    # Непустое соответствие без значения: ошибка 71, свойство пропускается (БСП:706–734,
+    # БСП:12541–12547). Пустое: уходит номер без имени (БСП:698–700, БСП:750–804), загрузка
+    # по номеру значение не находит (БСП:7557) и пишет пустое.
+    return None, "no_translation" if rule.values else "no_values"
+
+
+def _enum_outcome(source: Cell, target: Cell, rules: EnumRules) -> tuple[str, str] | str | None:
+    """Исход перевода колонки; `"name"` — сверять как без правила."""
+    translated, reason = _translation(source, rules)
+    rule = _chosen_rule(source, rules)
+    handler = rule is not None and rule.handler
+    if reason:
+        outcome = _unconfirmed(source, target, reason)
+    elif translated is None:
+        if not handler:
+            return "name"
+        outcome = _unconfirmed(source, target, "rule_handler")
+    elif ("" if target.empty else str(target.value)).casefold() == translated.casefold():
+        outcome = None
+    else:
+        outcome = "different", "target_empty" if target.empty else "value"
+    if handler:
+        # ПередВыгрузкой исполняется до поиска перевода и может вернуть своё (БСП:540–556).
+        return ("uncertain" if outcome is None else outcome[0]), "rule_handler"
+    return outcome
+
+
+def compare_cells(
+    source: Cell, target: Cell, enums: EnumRules | None = None
+) -> tuple[str, str] | None:
     """`None` — равны, иначе («different» или «uncertain», вид расхождения)."""
     if "other" in (source.kind, target.kind):
         return "uncertain", "not_comparable"
-    names = enums.get((source.type, source.value)) if source.kind == "enum" else None
-    if names is not None and not source.empty and (target.empty or target.kind == "enum"):
-        # Пустой перевод ПКЗ — тоже правило: значение источника в приёмнике не заполняется.
-        translated = "" if target.empty else target.value
-        if translated in names:
-            return None if len(names) == 1 else ("uncertain", "ambiguous_rule")
-        return "different", "target_empty" if target.empty else "value"
+    if (
+        enums is not None
+        and source.kind == "enum"
+        and not source.empty
+        and (target.empty or target.kind == "enum")
+    ):
+        outcome = _enum_outcome(source, target, enums)
+        if isinstance(outcome, tuple) or outcome is None:
+            return outcome
     if source.empty and target.empty:
         return None
     if source.empty:
@@ -177,6 +255,9 @@ def compare_cells(source: Cell, target: Cell, enums: EnumMap) -> tuple[str, str]
             return "uncertain", "same_name"
         return "different", "value"
     if source.value == target.value:
+        return None
+    # Имена объектов метаданных 1С не различают регистр.
+    if source.kind == "enum" and source.value.casefold() == target.value.casefold():
         return None
     if source.kind == "string" and source.value.startswith(target.value):
         return "different", "truncated"
@@ -219,7 +300,12 @@ def _choose(
 
 
 def _keyed(
-    side: Side, positions: list[int], enums: EnumMap
+    side: Side,
+    positions: list[int],
+    names: list[str],
+    enums: Mapping[str, EnumRules],
+    *,
+    translate: bool,
 ) -> tuple[dict[Key, list[tuple[Cell, ...]]], int]:
     """Строки по ключу и число строк, у которых ключ пуст целиком."""
     grouped: dict[Key, list[tuple[Cell, ...]]] = {}
@@ -229,7 +315,10 @@ def _keyed(
         if all(cell.empty for cell in cells):
             empty += 1
             continue
-        key = tuple(_key_part(cell, enums) for cell in cells)
+        key = tuple(
+            _key_part(cell, enums.get(name.casefold()) if translate else None, translate)
+            for cell, name in zip(cells, names, strict=True)
+        )
         if all(kind == "empty" for kind, _ in key):  # ПКЗ переводит значение в пустое
             empty += 1
             continue
@@ -237,18 +326,41 @@ def _keyed(
     return grouped, empty
 
 
-def _key_part(cell: Cell, enums: EnumMap) -> tuple[str, Any]:
+def _translated_name(cell: Cell, rules: EnumRules | None) -> str:
+    """Имя для ключа: перевод своего правила, иначе своё имя. Ошибки нет."""
+    translated = _translation(cell, rules)[0] if rules is not None else None
+    return str(cell.value) if translated is None else translated
+
+
+def _key_doubts(
+    side: Side, positions: list[int], names: list[str], enums: Mapping[str, EnumRules]
+) -> list[str]:
+    """Значения ключа, перевод которых не доказан: иначе строка — только «нет в приёмнике»."""
+    found: Counter[tuple[str, str]] = Counter()
+    for name, position in zip(names, positions, strict=True):
+        rules = enums.get(name.casefold())
+        for row in side.rows if rules is not None else ():
+            cell = row[position]
+            if rules is not None and cell.kind == "enum" and not cell.empty:
+                rule = _chosen_rule(cell, rules)
+                handler = rule is not None and rule.handler
+                reason = "rule_handler" if handler else _translation(cell, rules)[1]
+                if reason:
+                    found[name, reason] += 1
+    return [
+        f"ключ «{name}»: значение перечисления "
+        + ("может заменить обработчик" if reason == "rule_handler" else "не переводится")
+        + f" ({reason}), строк источника: {count}"
+        for (name, reason), count in found.items()
+    ]
+
+
+def _key_part(cell: Cell, rules: EnumRules | None, translate: bool) -> tuple[str, Any]:
     if cell.empty:
         return "empty", ""
     if cell.kind == "enum":
-        names = enums.get((cell.type, cell.value), frozenset({cell.value}))
-        if len(names) > 1:
-            raise LiveStageError(
-                f"значение ключа «{cell.value}» ({cell.type}) переводится правилами неоднозначно: "
-                f"{', '.join(sorted(names))}; выберите другой ключ"
-            )
-        name = next(iter(names))
-        return ("enum", name) if name else ("empty", "")
+        name = _translated_name(cell, rules) if translate else str(cell.value)
+        return ("enum", name.casefold()) if name else ("empty", "")
     return cell.kind, cell.value
 
 
@@ -289,7 +401,7 @@ def compare_sides(
     target: Side,
     key: list[str],
     fields: list[str] | None = None,
-    enums: EnumMap | None = None,
+    enums: Mapping[str, EnumRules] | None = None,
     doubts: Iterable[str] = (),
 ) -> Comparison:
     """`doubts` — причины, по которым совпадение нельзя считать доказанным (часть выборки)."""
@@ -307,10 +419,11 @@ def compare_sides(
         return Comparison("empty", ["обе выборки пусты: сверять нечего"], key, chosen)
     places = [[index[name.casefold()] for name in key] for index in (left, right)]
     _check_key_kinds(source, target, key, places)
-    # Имя перечисления источника в ключе переводится по правилам, у приёмника — уже своё.
-    source_rows, source_empty = _keyed(source, places[0], enums)
-    target_rows, target_empty = _keyed(target, places[1], {})
-    result = Comparison("match", list(doubts), key, chosen)
+    # Имя перечисления источника в ключе переводится правилом колонки, у приёмника — уже своё.
+    source_rows, source_empty = _keyed(source, places[0], key, enums, translate=True)
+    target_rows, target_empty = _keyed(target, places[1], key, enums, translate=False)
+    reasons = [*doubts, *_key_doubts(source, places[0], key, enums)]
+    result = Comparison("match", reasons, key, chosen)
 
     def key_view(row: tuple[Cell, ...], positions: list[int]) -> dict[str, Any]:
         return {name: row[p].view() for name, p in zip(key, positions, strict=True)}
@@ -343,7 +456,7 @@ def compare_sides(
             b = pair[1][0][right[name.casefold()]]
             if a.type and b.type and a.type != b.type:
                 types.setdefault(name, set()).add(f"{a.type} → {b.type}")
-            outcome = compare_cells(a, b, enums)
+            outcome = compare_cells(a, b, enums.get(name.casefold()))
             if outcome is None:
                 continue
             status, reason = outcome

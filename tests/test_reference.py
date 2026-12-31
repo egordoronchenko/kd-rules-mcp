@@ -410,7 +410,8 @@ def test_search_stop_words_and_partial_matches(service: Kd2Service) -> None:
     assert result["ignored_terms"] == ["не", "для"]
     matched = [item["matched"] for item in result["items"]]
     assert matched == sorted(matched, reverse=True)
-    assert result["complete"] == matched.count(2)
+    # Полное совпадение — все три значимых слова; частичные дополняют страницу до предела.
+    assert result["complete"] == matched.count(3)
     places = [(i["file"], i["line"]) for i in result["items"]]
     assert ("kd2-exchange-pitfalls/references/symptoms.md", 17) in places
     lone = service.reference_search("не для")  # только служебные — ищутся ими

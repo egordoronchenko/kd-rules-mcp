@@ -1497,11 +1497,15 @@ def create_server(service: Kd2Service) -> MCPServer:
         object: Annotated[str, Field(description="Object or code")],
         direction: Annotated[str, Field(description="export/import")] = "export",
         depth: Annotated[int, Field(description="Depth 0..10")] = 2,
+        property: Annotated[str | None, Field(description="Attribute or Table.Attribute")] = None,
         offset: ReviewOffset = 0,
         limit: ReviewLimit = 50,
     ) -> dict[str, Any]:
-        """Trace an object or rule code. Details: docs/tools.md."""
-        return await call(service.rules_trace, project_id, object, direction, depth, offset, limit)
+        """Trace an object or rule code. Optional property traces one attribute.
+        Details: docs/tools.md."""
+        return await call(
+            service.rules_trace, project_id, object, direction, depth, offset, limit, property
+        )
 
     @server.tool()
     async def handlers_queries(

@@ -1317,3 +1317,26 @@ def test_plan_name_comes_from_the_exchange_plan_directory() -> None:
     assert plan_name_from_path(path) == "ОбменЗарплата"
     assert plan_name_from_path(Path("workspace/bit-zup/ExchangeRules.xml")) is None
     assert plan_name_from_path(None) is None
+
+
+def test_posted_with_ignored_parameter_name_is_enough(
+    sides: tuple[sqlite3.Connection, ...],
+) -> None:
+    """Булево без обработчиков уходит реквизитом, имя параметра не читается (БСП:5474-5480)."""
+    source, target = sides
+    parameter = "<ИмяПараметраДляПередачи>П</ИмяПараметраДляПередачи>"
+    plain = pks("Проведен", "Проведен", parameter)
+    simple = plain.replace('Вид="Реквизит"', 'Вид="Реквизит" Тип="Булево"')
+    assert hits(run(income(simple), source, target), DOCUMENT_POSTING) == []
+    assert len(hits(run(income(plain), source, target), DOCUMENT_POSTING)) == 1
+
+
+@pytest.mark.parametrize(("code", "count"), [("5", 0), ("{УникальныйИдентификатор}", 1)])
+def test_posted_inside_special_group_is_not_sent(
+    sides: tuple[sqlite3.Connection, ...], code: str, count: int
+) -> None:
+    """Группу с кодом UUID выгрузка до свойств не раскрывает (БСП:12253-12275)."""
+    source, target = sides
+    group = pks_group("", "", pks("Проведен", "Проведен"), kind="")
+    group = group.replace("<Группа>", f"<Группа><Код>{code}</Код>", 1)
+    assert len(hits(run(income(group), source, target), DOCUMENT_POSTING)) == count

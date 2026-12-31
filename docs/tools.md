@@ -634,7 +634,8 @@ Effect: `read`.
 
 ### `rules_trace`
 
-Trace an object or rule code. Details: docs/tools.md.
+Trace an object or rule code. Optional property traces one attribute.
+Details: docs/tools.md.
 
 Effect: `read`.
 
@@ -644,6 +645,7 @@ Effect: `read`.
 | `object` | string | required | Object or code |
 | `direction` | string | `"export"` | export/import |
 | `depth` | integer | `2` | Depth 0..10 |
+| `property` | string \| null | `null` | Attribute or Table.Attribute |
 | `offset` | integer | `0` | Page offset |
 | `limit` | integer | `50` | Page size |
 
@@ -2400,13 +2402,15 @@ refer to table alias `Т`. Default key: `Ссылка` when the ПКО synchroni
 properties. Tabular sections, movements and registers need queries.
 
 `params`: values of `&Имя` — scalar, `{type, value}` (`{"type":"СправочникСсылка.Валюты","value":"<UUID>"}`,
-`{"type":"Дата","value":"2026-01-01T00:00:00"}`) or a list for `В (&Список)`. One value serves both queries.
+`{"type":"Дата","value":"2026-01-01T00:00:00"}`) or a list for `В (&Список)`. One value serves both queries;
+a reference whose type is named differently in the two bases needs two parameters, e.g. `&И` in `source_where` and `&П` in
+`target_where`.
 
 | `verdict` | Meaning |
 |---|---|
 | `match` | Both selections are complete and not empty; keys and compared values are equal, nothing is uncertain |
 | `differences` | Missing, extra, duplicate or different; uncertain values may be present too |
-| `uncertain` | No proven difference, but equality is not proven, see `reasons`: `ПЕРВЫЕ`/`TOP` anywhere in a query, empty keys, uncertain values, a ПКО with no comparable property |
+| `uncertain` | No proven difference, but equality is not proven, see `reasons`: `ПЕРВЫЕ`/`TOP` anywhere in a query, empty keys, uncertain values, a ПКО with no comparable property, a default key without some search properties |
 | `incomplete` | More rows than `max_rows`; nothing was compared |
 | `empty` | Both selections are empty; nothing was compared |
 
@@ -2414,20 +2418,42 @@ Sections `only_source`, `only_target`, `duplicates`, `rows` give `items` (first 
 strings are cut to 200 characters. The full report is `report_path`. `rows[].fields.<name>`: `status`, `reason`, both
 values. Reasons of `different`: `target_empty`, `source_empty`, `type`, `truncated`, `value`, `target_missing` (the
 referenced object does not exist in the target base, even if UUIDs are equal). Reasons of `uncertain`: `same_name`
-(different UUIDs, equal presentations), `missing_both` (the same reference is broken in both bases), `ambiguous_rule`
-(several ПКЗ translations), `not_comparable` (value storage, system enumerations, types, route points).
+(different UUIDs, equal presentations), `missing_both` (the same reference is broken in both bases), `not_comparable`
+(value storage, system enumerations, types, route points). With `rules_id`, four reasons for enumeration values occur in
+both statuses — `uncertain` when the values are equal, `different` otherwise. The exchange does not send the value, so an
+equal one may be left over from before it:
+
+- `no_translation` — the ПКО of this property has ПКЗ, but not for this value: БСП logs error 71 and skips the property;
+- `no_values` — an enumeration-to-enumeration ПКО without ПКЗ: a number goes instead of the name, the target gets an empty
+  value;
+- `no_rule` — the property names a ПКО that is not in the file (БСП raises an exception on it), or names none and no ПКО
+  has this enumeration as its source (the property is not sent);
+- `rule_handler` — that ПКО has `ПередВыгрузкой`, which runs before the translation and may replace or cancel it, whatever
+  the target type is.
+
+In a key column a value without a translation keeps its own name, and with `rule_handler` the translated name is used all the
+same: the row may get into `only_source`. The column and the reason are in `reasons`. If the key column holds enumerations
+on one side and references on the other, the call is refused: pass another `key` or your own queries. Rules with a ПКС group
+inside a ПКС group are refused too.
 
 Comparison rules: empty string, `NULL`, `Неопределено`, empty reference and empty date are equal; 0 and `Ложь` are
 values; trailing spaces are ignored, letter case and other invisible characters are not. References are equal by UUID,
-enumerations by value name (with `rules_id` — after ПКЗ) even if types differ: the type pairs are in `other_types`.
+enumerations by value name (letter case ignored) even if types differ: the type pairs are in `other_types`. With `rules_id` the name is
+translated by the ПКЗ of the ПКО that БСП applies to this very property: the one its ПКС names, otherwise the last ПКО of
+the file with this source type. ПКЗ of other ПКО are not used.
 References in the key are checked for existence too. Rows with a duplicate key are listed but not compared by fields.
-Predefined items mapped by ПКЗ in catalogs are compared by UUID and may give a false `value`.
+Predefined items mapped by ПКЗ in catalogs are compared by UUID and may give a false `value`; an enumeration mapped by ПКЗ
+to a string, a Boolean or a predefined catalog item gives a false `type`.
 
 With `rules_id`: `skipped` lists properties outside the comparison (`handler`, `table`, `disabled`, `no_source`,
-`no_target`, `complex_name`, `parameter`, `several_rules`); `notes` — handlers and flags that can legitimately explain a
+`no_target`, `complex_name`, `parameter`, `several_rules`, and `special` — БСП sends the source UUID or subconto nodes
+instead of the field or of the whole group); `notes` — handlers and flags that can legitimately explain a
 difference, first of all search by fields after search by identifier. Such objects have another UUID, so with the
 default key they appear in both `only_source` and `only_target`: pass `key` with target property names; `Ссылка` is then
-compared as a field, and an equal presentation gives `same_name`. `match` covers only `key` and `fields`.
+compared as a field, and an equal presentation gives `same_name`. `match` covers only `key` and `fields`. Without
+synchronization by identifier the default key is the header ПКС with `Поиск` or `Обязательное`. When such a search
+property cannot enter the default key (a handler computes it, for example), different objects may share the key: `reasons`
+names the property and `match` becomes `uncertain`. Pass `key`, or `source_query` and `target_query`.
 
 ## EnterpriseData authoring
 
@@ -3485,6 +3511,30 @@ Reference cascades show target search fields and `НеВыгружатьОбъе
 a property handler; literal `ТолькоПолучитьУзелСсылки=Истина` selects reference mode (БСП:321–330).
 Live registration may promote a reference to a full object
 (БСП:3393–3437), hence `registration_override="unknown"`.
+
+`property="ИНН"` or `property="Товары.Номенклатура"` adds the section `property`: the path of one attribute through the
+traced ПКО. The name is matched with the source and target names of ПКС, letter case ignored; without a table name it
+matches at any level. More than one dot is an error.
+
+| Key | Content |
+|---|---|
+| `rules` | Page of matching ПКС and groups: `address`, `pko`, `depth`, `kind`, `side` (`source`, `target`, `both`; `parameter` — only `ИмяПараметраДляПередачи` matches), `source`, `target`, `group`, `parameter` (if any), `search`, `required`, `disabled`, `disabled_by`, `handlers` (events with code) and `value_rule` |
+| `value_rule` | The ПКО that converts the value: `choice` is `explicit` (the ПКС names it), `by_type` (last ПКО of the source type), `not_needed` (primitive type, or БСП sends the source UUID) or `unknown` (the rules store no type or a composite one, the value comes from incoming data, or the target is an account dimension; `unchecked` says which); `code`, `address` |
+| `stops` | Proven reasons why the attribute does not arrive: `reason`, `address`, `message`, `evidence` (БСП:N); at most `limit`, the total is `stops_total`, `offset` does not apply |
+| `mentions` | Page of places in handler code that name the attribute, its other-side name or its parameter — after a dot, in `["Name"]`, in a literal that is a list of names, in a query text: `address`, `event`, `line`, `name`, `fragment`, `match: "text"`. Handlers of the traced ПКО and ПВД, conversion events and algorithms they call; comments and disabled rules are left out. A mention does not prove that the code runs |
+| `unchecked` | What the rules file cannot prove: conditions in handlers, registration, data and node settings, named queries, names assembled in code, and the reasons that look likely but are not proven (a handler may export the whole object or pick the ПКО by the actual value) |
+
+| `stops[].reason` | Meaning |
+|---|---|
+| `not_in_rules` | A ПКО of the object, or one called directly by a handler of its ПВД, has no ПКС with this name. A handler may still fill the attribute, see `mentions` |
+| `disabled` | The ПКС or a group above it is disabled; `by` is the disabled node (БСП:5342–5344). |
+| `reference_only` | The ПКО is exported only as a reference, and this ПКС is not a search property: only header ПКС with `Поиск` or `Обязательное` go into a reference (БСП:5346–5352). Not given, but named in `unchecked`, when a handler sets `ВыгрузитьОбъект` or `ТолькоПолучитьУзелСсылки` or runs code built at run time. Calls from rules that never run themselves are counted as calls |
+| `unreachable` | Nothing in the file exports the ПКО. Given only when every enabled ПКС has a rule code or a source type: otherwise the actual value may select the ПКО (БСП:12485–12497) |
+| `rule_missing` | The value needs a ПКО that is not in the file: an absent code makes БСП raise an exception (БСП:12340); if no ПКО has this source type, a filled value is skipped without an error (БСП:12464–12495), while an empty one is still written (БСП:12436–12458) |
+| `no_target` | No target property, or the value goes to the parameter `ИмяПараметраДляПередачи` (БСП:12064–12074): only a load handler can fill the attribute |
+
+An empty `stops` does not mean that the attribute arrives: read `unchecked`. If the file has a ПКС group inside a ПКС group
+(`format.nested_group`), БСП misreads the rules: only `not_in_rules` is given, and `unchecked` names the group.
 
 Example, abbreviated synthetic response to `rules_trace(project_id="demo", object="Документ.Пример")`:
 

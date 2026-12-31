@@ -111,6 +111,7 @@ from kd_rules_mcp.validation.address import (
     pks_address,
     pks_segments,
     rule_address,
+    side_kind,
     side_name,
     walk_pks,
 )
@@ -135,6 +136,7 @@ from kd_rules_mcp.validation.handler_modules import (
     executes_modules,
 )
 from kd_rules_mcp.validation.handlers import EVENT_AREAS
+from kd_rules_mcp.validation.pks_export import export_kind
 from kd_rules_mcp.validation.report import ValidationReport
 from kd_rules_mcp.validation.structure import (
     REF_ONLY_LOAD_NOTE,
@@ -1730,7 +1732,7 @@ def _conducted_pks(pko: Node) -> bool:
             continue
         if side_name(node, "Приемник").casefold() != "проведен":
             continue
-        if str(node.get("ИмяПараметраДляПередачи")).strip():
+        if export_kind(node) != "field":
             continue
         return True
     return False
@@ -1773,7 +1775,7 @@ def _predefined_search_pks(pko: Node) -> bool:
             continue
         if side_name(node, "Приемник").casefold() != _PREDEFINED_NAME:
             continue
-        if str(node.get("ИмяПараметраДляПередачи")).strip():
+        if export_kind(node) != "field":
             continue
         if node.attrs.get("Поиск") is True or node.attrs.get("Обязательное") is True:
             return True
@@ -2072,14 +2074,13 @@ def _enabled_pks(
         path = f"{prefix}{segment}"
         nested = collection or _is_collection(item)
         yield path, item, nested, ancestors
-        if item.is_group:
+        if export_kind(item) == "group":
             extra = join_code(str(item.get(name)) for name in _GROUP_FILLERS)
             yield from _enabled_pks(item, f"{path}/", nested, f"{ancestors}\n{extra}")
 
 
 def _is_collection(node: Node) -> bool:
-    child = node.child("Приемник")
-    kind = str(child.attrs.get("Вид", "")) if child is not None else ""
+    kind = side_kind(node, "Приемник")
     return (
         kind == "ТабличнаяЧасть"
         or kind == "НаборЗаписейПоследовательности"
@@ -2118,7 +2119,7 @@ def _object_groups(
         path = f"{prefix}{segment}"
         yield path, item
         kind = _collection_class(item, pko, target)
-        rules_kind = _side_kind(item, "Приемник")
+        rules_kind = side_kind(item, "Приемник")
         # Пустой вид — простая группировка: дети пишут тот же объект (БСП:11654).
         # Непустой неразобранный вид коллекцией может быть, внутрь не спускаемся.
         if kind in ("table", "movement") or (kind is None and rules_kind):
@@ -2133,7 +2134,7 @@ def _collection_class(node: Node, pko: Node, target: Structure | None) -> str | 
     его к простой группировке (БСП:11654), но это не вид из правил. Структура
     приёмника, если свойство найдено, вид подтверждает.
     """
-    rules_class = _classify_kind(_side_kind(node, "Приемник"))
+    rules_class = _classify_kind(side_kind(node, "Приемник"))
     if target is None:
         return rules_class
     name = side_name(node, "Приемник")
@@ -2171,11 +2172,6 @@ def _classify_kind(kind: str) -> str | None:
     return None
 
 
-def _side_kind(node: Node, side: str) -> str:
-    child = node.child(side)
-    return str(child.attrs.get("Вид", "")) if child is not None else ""
-
-
 def _property_source_types(
     node: Node, pko: Node, ancestors: list[Node], source: Structure | None
 ) -> tuple[str, ...] | None:
@@ -2195,7 +2191,7 @@ def _property_source_types(
         name = side_name(item, "Источник")
         if not name:
             return None
-        kind = _side_kind(item, "Источник") if item.is_group else ""
+        kind = side_kind(item, "Источник") if item.is_group else ""
         prop = source.find(obj, f"{prefix}{name}", parent_kind, kind)
         if prop is None:
             return None

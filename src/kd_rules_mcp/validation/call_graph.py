@@ -119,7 +119,11 @@ def scope_call(edge: CallEdge, roots: set[str]) -> CallEdge:
 
 
 def node_index(rules: ExchangeRules) -> dict[str, tuple[Node, bool]]:
-    """Полные адреса. Группы ПКО/ПВД не выключают потомков; группы ПКС выключают."""
+    """Полные адреса. Группы ПКО/ПВД не выключают потомков; группы ПКС выключают.
+
+    Файл с группой ПКС внутри группы БСП читает со сбоем, и чем он обернётся, граф не вычисляет:
+    об этом говорит `format.nested_group`.
+    """
     found: dict[str, tuple[Node, bool]] = {}
 
     def visit(node: Node) -> None:

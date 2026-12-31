@@ -10,7 +10,7 @@ from kd_rules_mcp.kd2.model import ExchangeRules, RegistrationRules, object_name
 from kd_rules_mcp.kd2.queries import parse_queries
 from kd_rules_mcp.kd2.rules_io import load_rules
 from kd_rules_mcp.service.base import ServiceBase
-from kd_rules_mcp.service.views import pro_view, slice_rows
+from kd_rules_mcp.service.views import page_limit, pro_view, slice_rows
 from kd_rules_mcp.validation.address import pro_addresses, rule_address, side_name
 from kd_rules_mcp.validation.call_graph import (
     CallEdge,
@@ -32,6 +32,7 @@ from kd_rules_mcp.validation.handlers import (
     handler_area,
     handler_sources,
 )
+from kd_rules_mcp.validation.property_trace import TracedPko, trace_property
 from kd_rules_mcp.validation.structure import (
     check_structures,
     ref_only_pko_codes,
@@ -229,16 +230,10 @@ class ReviewMixin(ServiceBase):
                 )
             return slice_rows(rows, offset, limit)
 
-    def _trace_registration(
-        self, project_id: str, object_name: str, source: str = ""
-    ) -> dict[str, Any]:
-        """ПРО объекта из правил регистрации рядом с правилами обмена.
-
-        Правила регистрации работают в конфигурации-источнике (как в `rules_pack`): файл,
-        у которого `Конфигурация` другая, — правила обратного направления. Типично это
-        `CorrespondentExchangeRules.xml` рядом с `RegistrationRules.xml` своей базы. Такой
-        файл пропускается и называется в `skipped`, а не выдаётся за «ПРО нет».
-        """
+    def _trace_registration_documents(
+        self, project_id: str, source: str = ""
+    ) -> tuple[list[tuple[str, RegistrationRules]], list[str], list[str]]:
+        """Документы регистрации комплекта, ошибки чтения и пропущенные чужие файлы."""
         project = self.workspace.get(project_id)
         folder = project.source_path.parent if project.source_path else None
         documents: list[tuple[str, RegistrationRules]] = []
@@ -287,7 +282,25 @@ class ReviewMixin(ServiceBase):
                 )
                 continue
             matching.append((origin, document))
-        documents = matching
+        return matching, errors, skipped
+
+    def _trace_registration(
+        self,
+        project_id: str,
+        object_name: str,
+        source: str = "",
+        kit: tuple[list[tuple[str, RegistrationRules]], list[str], list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """ПРО объекта из правил регистрации рядом с правилами обмена.
+
+        Правила регистрации работают в конфигурации-источнике (как в `rules_pack`): файл,
+        у которого `Конфигурация` другая, — правила обратного направления. Типично это
+        `CorrespondentExchangeRules.xml` рядом с `RegistrationRules.xml` своей базы. Такой
+        файл пропускается и называется в `skipped`, а не выдаётся за «ПРО нет».
+        """
+        documents, errors, skipped = (
+            kit if kit is not None else self._trace_registration_documents(project_id, source)
+        )
         rows: list[dict[str, Any]] = []
         for origin, document in documents:
             nodes = document.rules()
@@ -315,6 +328,7 @@ class ReviewMixin(ServiceBase):
         depth: int = 2,
         offset: int = 0,
         limit: int = 50,
+        property: str | None = None,
     ) -> dict[str, Any]:
         if direction not in ("export", "import") or not 0 <= depth <= 10:
             raise Kd2Error("direction: export/import; depth: 0..10")
@@ -390,6 +404,7 @@ class ReviewMixin(ServiceBase):
                     calls.extend((edge, address) for edge in graph.from_address(address))
 
             seen: dict[str, int] = {}
+            pko_depth: dict[str, int] = {}
             depth_limited = False
             by_code = {p.code.casefold(): p for p in rules.pko()}
 
@@ -404,6 +419,7 @@ class ReviewMixin(ServiceBase):
                     return
                 seen[code.casefold()] = level
                 address = rule_address(pko)
+                pko_depth[address] = min(level, pko_depth.get(address, level))
                 if pko.code not in analysis["evidence"]:
                     analysis["evidence"][pko.code] = validation_evidence(rules, pko.code, graph)
                 pko_rows.append(
@@ -493,8 +509,9 @@ class ReviewMixin(ServiceBase):
                     "ПослеЗагрузкиОбъекта",
                 )
             ]
+            registration_kit = self._trace_registration_documents(project_id, rules.source_name)
             registrations = [
-                self._trace_registration(project_id, name, rules.source_name)
+                self._trace_registration(project_id, name, rules.source_name, registration_kit)
                 for name in sorted(object_names)
             ]
             unique_calls: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -515,7 +532,8 @@ class ReviewMixin(ServiceBase):
                     ),
                 )
                 unique_calls.setdefault(key, call)
-            return {
+            unique_pko = list({row["address"]: row for row in pko_rows}.values())
+            result: dict[str, Any] = {
                 "object": (str(selected[0].get(side)) or selected[0].code) if selected else object,
                 "found": bool(selected or branches),
                 "status": "found" if selected or branches else "not_found",
@@ -530,9 +548,7 @@ class ReviewMixin(ServiceBase):
                     "skipped": sorted({s for r in registrations for s in r["skipped"]}),
                 },
                 "branches": slice_rows(branches, offset, limit),
-                "pko": slice_rows(
-                    list({row["address"]: row for row in pko_rows}.values()), offset, limit
-                ),
+                "pko": slice_rows(unique_pko, offset, limit),
                 "calls": slice_rows(list(unique_calls.values()), offset, limit),
                 "cascades": slice_rows(
                     list(
@@ -545,3 +561,40 @@ class ReviewMixin(ServiceBase):
                 ),
                 "events": slice_rows(events, offset, limit),
             }
+            if property is None:
+                return result
+            traced = [
+                TracedPko(
+                    str(row["code"]),
+                    str(row["address"]),
+                    pko_depth.get(str(row["address"]), 0),
+                    by_code[str(row["code"]).casefold()],
+                    order,
+                )
+                for order, row in enumerate(unique_pko)
+                if str(row["code"]).casefold() in by_code
+            ]
+            traced_property = trace_property(
+                rules,
+                graph,
+                property,
+                traced=traced,
+                branches=branches,
+                unreachable=unreachable,
+                ref_only=ref_only,
+                found=bool(result["found"]),
+                depth_limited=depth_limited,
+                registration=[document for _origin, document in registration_kit[0]],
+                registration_available=bool(registration_kit[0]),
+            )
+            stops = traced_property["stops"]
+            shown = page_limit(limit)
+            result["property"] = {
+                "name": traced_property["name"],
+                "rules": slice_rows(traced_property["rules"], offset, limit),
+                "mentions": slice_rows(traced_property["mentions"], offset, limit),
+                "stops": stops[:shown],
+                "stops_total": len(stops),
+                "unchecked": traced_property["unchecked"],
+            }
+            return result

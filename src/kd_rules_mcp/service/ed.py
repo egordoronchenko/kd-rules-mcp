@@ -34,6 +34,7 @@ from kd_rules_mcp.service.ed_routes import EdRoutesMixin
 from kd_rules_mcp.service.ed_schema import SchemaProject
 from kd_rules_mcp.service.paths import Settings
 from kd_rules_mcp.validation.ed_interface import validate_interface
+from kd_rules_mcp.validation.ed_kd3 import validate_kd3_loader
 from kd_rules_mcp.validation.ed_layers import (
     validate_effective_links,
     validate_effective_schema,
@@ -856,6 +857,7 @@ class EdMixin(ServiceBase):
                 limit,
             )
         report = validate_links(project.document, project.index, references)
+        report.extend(validate_kd3_loader(project.document, project.index))
         if project.manager_project_id is None:
             # У проекта авторинга интерфейс проверяет ed.writer.entrypoint по модели.
             report.extend(validate_interface(project.document, project.index))
@@ -1115,11 +1117,11 @@ class EdMixin(ServiceBase):
         base = snap.manager.source_document or snap.manager.base
         if base.files:
             # Метод, которого нет в базовом модуле, может добавить слой — тогда skipped.
+            base_addresses = addresses.build_addresses(base)
             report.extend(
-                validate_interface(
-                    base, addresses.build_addresses(base), extensions=bool(snap.manager.layers)
-                )
+                validate_interface(base, base_addresses, extensions=bool(snap.manager.layers))
             )
+            report.extend(validate_kd3_loader(base, base_addresses))
         layer_index = layer_views.build_layer_addresses(snap.manager)
 
         def issue_order(issue):

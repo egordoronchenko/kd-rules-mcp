@@ -23,10 +23,19 @@ from kd_rules_mcp.validation.address import (
     pkz_address,
     pro_addresses,
     rule_address,
+    side_kind,
     side_name,
     walk_pkz,
 )
-from kd_rules_mcp.validation.handlers import collect_handlers
+from kd_rules_mcp.validation.mentions import (
+    IDENT,
+    SEP,
+    WORD_START,
+    fragment,
+    iter_texts,
+    leaf_spans,
+    longest_owner,
+)
 from kd_rules_mcp.validation.report import Issue, Skipped, ValidationReport
 from kd_rules_mcp.validation.structure import (
     Property,
@@ -42,7 +51,6 @@ USED_LIMIT = 20
 UNUSED_LIMIT = 5
 UNUSED_TYPE_LIMIT = 2
 TYPE_LIMIT = 5
-FRAGMENT_LIMIT = 120
 MISSING_SHOWN = 10
 
 _PLAN_CONTENT_ITEM = "ЭлементСоставаПланаОбмена"
@@ -103,31 +111,10 @@ EVENT_SIDES: dict[tuple[str, str], str] = {
     ("parameter", "ПослеЗагрузкиПараметра"): "both",
 }
 
-_PREFIX_KIND = {
-    "Конвертация": "exchange_rules",
-    "ПКО": "pko",
-    "ПКС": "pks",
-    "ПКГС": "pks_group",
-    "ПВД": "pvd",
-    "ПОД": "pod",
-    "Параметры": "parameter",
-    "Алгоритм": "algorithm",
-    "ПРО": "pro",
-}
-
 _KIND_MANAGER = {info[1]: info[2] for info in KINDS.values()}
 _KIND_TYPE_HEAD = {info[1]: info[4].rstrip(".") for info in KINDS.values()}
-_IDENT = r"0-9A-Za-zА-Яа-яЁё_"
-_WORD_START = rf"(?<![{_IDENT}])"
-_SEP = r"[\s|]*\.[\s|]*"
-_PAIR = re.compile(rf"{_WORD_START}([{_IDENT}]+){_SEP}([{_IDENT}]+)", re.IGNORECASE)
-_THIRD = re.compile(rf"{_SEP}([{_IDENT}]+)", re.IGNORECASE)
-_LEAF = re.compile(rf"{_SEP}([{_IDENT}]+)")
-_ROOT = re.compile(rf"(?<![{_IDENT}.])(?:Источник|Объект)[\s|]*$", re.IGNORECASE)
-_CALL = re.compile(r"\s*\(")
-_LITERAL = re.compile(r'"(?:[^"]|"")*"?')
-_BRACKET = re.compile(rf'\[\s*"([{_IDENT}]+)"\s*\]', re.IGNORECASE)
-_WORD = re.compile(rf"[{_IDENT}]+")
+_PAIR = re.compile(rf"{WORD_START}([{IDENT}]+){SEP}([{IDENT}]+)", re.IGNORECASE)
+_THIRD = re.compile(rf"{SEP}([{IDENT}]+)", re.IGNORECASE)
 _VALUE_FORMS = {
     "Перечисление": ("Перечисление", "Перечисления", "ПеречислениеСсылка"),
     "Справочник": ("Справочник", "Справочники", "СправочникСсылка"),
@@ -783,10 +770,7 @@ def _collect_pks_uses(
             structure, obj = structures[tag], objects[tag]
             if not name or structure is None or obj is None:
                 continue
-            child = item.child(tag)
-            group_kind = (
-                str(child.attrs.get("Вид", "")) if child is not None and item.is_group else ""
-            )
+            group_kind = side_kind(item, tag) if item.is_group else ""
             full_path = f"{prefixes[tag]}{name}"
             prop = structure.find(obj, full_path, parent_kinds[tag], group_kind)
             if prop is None:
@@ -1204,7 +1188,7 @@ def find_mentions(
     owners = _rule_objects(document, old_sides, scan)
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int, str, str]] = set()
-    for item in _iter_texts(document):
+    for item in iter_texts(document):
         cleaned = item["text"] if item["event"] == "ТипЗначения" else strip_comments(item["text"])
         for side in _text_sides(item):
             occupied: list[tuple[int, int]] = []
@@ -1304,12 +1288,6 @@ class _Leaf:
     in_header: bool
 
 
-def _after_root(text: str, end: int) -> bool:
-    """Перед позицией стоит сам объект правила: `Источник` или `Объект`, а не их реквизит."""
-    match = _ROOT.search(text[max(0, end - 40) : end])
-    return match is not None
-
-
 def _leaf_names(leaves: Sequence[_Leaf], from_root: bool) -> str:
     """Имена, которые могло означать обращение; пусто — удалённого оно не касается.
 
@@ -1335,23 +1313,7 @@ def _collect_leaf_mentions(
 ) -> None:
     if not leaves:
         return
-    # Имя с открывающей скобкой — вызов метода (`Товары.Количество()`), а не свойство.
-    spans = [
-        (*match.span(1), _after_root(cleaned, match.start()))
-        for match in _LEAF.finditer(cleaned)
-        if not _CALL.match(cleaned, match.end())
-    ]
-    spans.extend(
-        (*match.span(1), _after_root(cleaned, match.start()))
-        for match in _BRACKET.finditer(cleaned)
-    )
-    if item["event"] == "ПоследовательностьПолейПоиска":
-        # Имена полей поиска стоят в строке без точки: «Наименование,ИНН» — реквизиты шапки.
-        for literal in _LITERAL.finditer(cleaned):
-            spans.extend(
-                (*match.span(), True)
-                for match in _WORD.finditer(cleaned, literal.start(), literal.end())
-            )
+    spans = leaf_spans(cleaned, item["event"])
     for start, end, from_root in sorted(set(spans)):
         found = leaves.get(cleaned[start:end].casefold())
         shown = _leaf_names(found, from_root) if found else ""
@@ -1389,27 +1351,9 @@ def _emit_mention(
             "side": side,
             "match": "text",
             "by": by,
-            "fragment": _fragment(cleaned, start, end),
+            "fragment": fragment(cleaned, start, end),
         }
     )
-
-
-def _fragment(text: str, start: int, end: int) -> str:
-    line_start = text.rfind("\n", 0, start) + 1
-    line_end = text.find("\n", end)
-    if line_end < 0:
-        line_end = len(text)
-    raw = text[line_start:line_end]
-    stripped = raw.strip()
-    if len(stripped) <= FRAGMENT_LIMIT:
-        return stripped
-    lead = len(raw) - len(raw.lstrip())
-    rel_start = max(0, start - line_start - lead)
-    rel_end = max(rel_start, end - line_start - lead)
-    window = FRAGMENT_LIMIT
-    left = max(0, rel_start - max(0, (window - (rel_end - rel_start)) // 2))
-    piece = stripped[left : left + window]
-    return piece.strip()
 
 
 def _mention_index(
@@ -1484,67 +1428,6 @@ def _mention_index(
             "headers": headers,
         }
     return index
-
-
-def _iter_texts(document: RulesDocument) -> Iterator[dict[str, str]]:
-    if isinstance(document, RegistrationRules):
-        for handler in collect_handlers(document):
-            yield {
-                "address": handler.address,
-                "event": handler.event,
-                "text": handler.text,
-                "kind": "pro",
-                "owner": handler.address,
-            }
-        return
-    if not isinstance(document, ExchangeRules):
-        return
-    pko_addresses = sorted((rule_address(pko) for pko in document.pko()), key=len, reverse=True)
-    for handler in collect_handlers(document):
-        owner = handler.address
-        if handler.file_prefix in {"ПКС", "ПКГС"}:
-            owner = _longest_owner(handler.address, pko_addresses)
-        yield {
-            "address": handler.address,
-            "event": handler.event,
-            "text": handler.text,
-            "kind": _PREFIX_KIND.get(handler.file_prefix, handler.file_prefix),
-            "owner": owner,
-        }
-    for query in document.queries():
-        text = query.values.get("Текст", "")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        yield {
-            "address": rule_address(query),
-            "event": "Текст",
-            "text": text,
-            "kind": "query",
-            "owner": rule_address(query),
-        }
-    parameters = document.root.child("Параметры")
-    if parameters is None:
-        return
-    for item in parameters.items:
-        if item.kind.name != "parameter":
-            continue
-        type_name = str(item.attrs.get("ТипЗначения", "")).strip()
-        if not type_name:
-            continue
-        yield {
-            "address": rule_address(item),
-            "event": "ТипЗначения",
-            "text": type_name,
-            "kind": "parameter",
-            "owner": rule_address(item),
-        }
-
-
-def _longest_owner(address: str, pko_addresses: Sequence[str]) -> str:
-    for candidate in pko_addresses:
-        if address == candidate or address.startswith(f"{candidate} / "):
-            return candidate
-    return address
 
 
 def _text_sides(item: Mapping[str, str]) -> tuple[str, ...]:
@@ -1681,7 +1564,7 @@ def annotate_gone(gone: list[dict[str, Any]], affected: Sequence[Mapping[str, An
     count = 0
     for row in gone:
         address = str(row["address"])
-        owner = _longest_owner(address, ordered) if ordered else address
+        owner = longest_owner(address, ordered) if ordered else address
         if owner in removed or address in removed:
             row["object_removed"] = True
             count += 1

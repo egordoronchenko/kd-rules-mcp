@@ -404,6 +404,88 @@ def without_routine(text: str, name: str) -> str:
     return text[: routine.span.char_start] + text[routine.span.char_end :]
 
 
+def _direction_module(*, receive_handlers: bool) -> str:
+    handlers = ""
+    if receive_handlers:
+        handlers = (
+            "Процедура ПКО_А_ПриКонвертацииДанныхXDTO("
+            "ДанныеXDTO, ПолученныеДанные, КомпонентыОбмена)\n"
+            "КонецПроцедуры\n"
+            "Процедура ПКО_А_ПередЗаписьюПолученныхДанных("
+            "ПолученныеДанные, ДанныеИБ, КонвертацияСвойств, КомпонентыОбмена)\n"
+            "КонецПроцедуры\n"
+        )
+    return (
+        "Функция ВерсияФорматаМенеджераОбмена() Экспорт\n"
+        '\tВозврат "2";\n'
+        "КонецФункции\n"
+        "Процедура ЗаполнитьПравилаКонвертацииОбъектов("
+        "НаправлениеОбмена, ПравилаКонвертации) Экспорт\n"
+        '\tЕсли НаправлениеОбмена = "Отправка" Тогда\n'
+        "\t\tДобавитьПКО_А_Отправка(ПравилаКонвертации);\n"
+        "\tКонецЕсли;\n"
+        '\tЕсли НаправлениеОбмена = "Получение" Тогда\n'
+        "\t\tДобавитьПКО_А(ПравилаКонвертации);\n"
+        "\tКонецЕсли;\n"
+        "КонецПроцедуры\n"
+        "Процедура ДобавитьПКО_А_Отправка(ПравилаКонвертации)\n"
+        "\tПравилоКонвертации = ОбменДаннымиXDTOСервер."
+        "ИнициализироватьПравилоКонвертацииОбъекта(ПравилаКонвертации);\n"
+        '\tПравилоКонвертации.ИмяПКО = "А_Отправка";\n'
+        "\tПравилоКонвертации.ОбъектДанных = Метаданные.Справочники.Образец;\n"
+        '\tПравилоКонвертации.ОбъектФормата = "Catalog.Sample";\n'
+        "КонецПроцедуры\n"
+        "Процедура ДобавитьПКО_А(ПравилаКонвертации)\n"
+        "\tПравилоКонвертации = ОбменДаннымиXDTOСервер."
+        "ИнициализироватьПравилоКонвертацииОбъекта(ПравилаКонвертации);\n"
+        '\tПравилоКонвертации.ИмяПКО = "А";\n'
+        "\tПравилоКонвертации.ОбъектДанных = Метаданные.Справочники.Образец;\n"
+        '\tПравилоКонвертации.ОбъектФормата = "Catalog.Sample";\n'
+        "КонецПроцедуры\n"
+        "Процедура СвояВКонцеМодуля()\n"
+        "\tПроба = 1;\n"
+        "КонецПроцедуры\n" + handlers
+    )
+
+
+def test_predict_losses_adds_lost_receive_handlers() -> None:
+    document = read_manager_text(_direction_module(receive_handlers=True))
+    predicted = adapter.predict_losses(document)
+    assert predicted == [
+        "СвояВКонцеМодуля",
+        "ПКО_А_ПриКонвертацииДанныхXDTO",
+        "ПКО_А_ПередЗаписьюПолученныхДанных",
+    ]
+
+
+def test_predict_losses_without_direction_change() -> None:
+    text = (
+        "Функция ВерсияФорматаМенеджераОбмена() Экспорт\n"
+        '\tВозврат "2";\n'
+        "КонецФункции\n"
+        "Процедура ЗаполнитьПравилаКонвертацииОбъектов("
+        "НаправлениеОбмена, ПравилаКонвертации) Экспорт\n"
+        '\tЕсли НаправлениеОбмена = "Получение" Тогда\n'
+        "\t\tДобавитьПКО_А(ПравилаКонвертации);\n"
+        "\tКонецЕсли;\n"
+        "КонецПроцедуры\n"
+        "Процедура ДобавитьПКО_А(ПравилаКонвертации)\n"
+        "\tПравилоКонвертации = ОбменДаннымиXDTOСервер."
+        "ИнициализироватьПравилоКонвертацииОбъекта(ПравилаКонвертации);\n"
+        '\tПравилоКонвертации.ИмяПКО = "А";\n'
+        "\tПравилоКонвертации.ОбъектДанных = Метаданные.Справочники.Образец;\n"
+        '\tПравилоКонвертации.ОбъектФормата = "Catalog.Sample";\n'
+        "КонецПроцедуры\n"
+        "Процедура СвояВКонцеМодуля()\n"
+        "\tПроба = 1;\n"
+        "КонецПроцедуры\n"
+        "Процедура ПКО_А_ПриКонвертацииДанныхXDTO("
+        "ДанныеXDTO, ПолученныеДанные, КомпонентыОбмена)\n"
+        "КонецПроцедуры\n"
+    )
+    assert adapter.predict_losses(read_manager_text(text)) == ["СвояВКонцеМодуля"]
+
+
 def test_prediction_matches_actual_lost_procedures() -> None:
     text = probe()
     predicted = adapter.predict_losses(read_manager_text(text))
@@ -484,6 +566,150 @@ def test_dry_run_never_copies_or_connects(
     assert "прогноз без базы" in out
     assert "ИТОГ " + ("РАЗЛИЧИЯ" if with_losses else "OK") in out
     assert not fake.calls and not adapter.RUNS.exists()
+
+
+@pytest.mark.parametrize("calls", [True, False])
+def test_dry_run_of_breaking_module_is_not_ok(
+    calls: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Стек областей пуст — загрузка прервётся на чтении: «потерь нет» говорить нельзя."""
+    text = "// #КонецОбласти\n" + pilot()
+    if not calls:
+        text = "\n".join(line for line in text.split("\n") if "\tДобавитьПКО_" not in line)
+    module = tmp_path / "module.bsl"
+    module.write_text(text, encoding="utf-8")
+    assert adapter.main(["roundtrip", str(module), "--dry-run"]) == 1
+    out = capsys.readouterr().out
+    assert "ПРОГНОЗ НЕПОЛОН загрузка прервётся" in out
+    assert "процедуры: нет" not in out and "ИТОГ OK" not in out
+
+
+def _dry_run(text: str, folder: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
+    module = folder / "module.bsl"
+    module.write_text(text, encoding="utf-8")
+    code = adapter.main(["roundtrip", str(module), "--dry-run"])
+    return code, capsys.readouterr().out
+
+
+def test_dry_run_with_known_loss_and_break_is_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Известная потеря не отменяет того, что остальное посчитать нельзя."""
+    text = "// #КонецОбласти\n" + pilot() + "\nПроцедура Своя()\nА = 1;\nКонецПроцедуры\n"
+    code, out = _dry_run(text, tmp_path, capsys)
+    assert code == 1
+    assert "Своя" in out and "ИТОГ ПРОГНОЗ НЕПОЛОН" in out and "ИТОГ РАЗЛИЧИЯ" not in out
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("А" * 150, None),
+        ("А" * 151, "имя длиннее 150 знаков"),
+        ("А_ПриОбработкеБ", "имя содержит «_ПриОбработке»"),
+    ],
+)
+def test_dry_run_names_pod_lost_by_name(
+    name: str, reason: str | None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Наименование ПОД в КД 3 — 150 знаков (Catalogs/ПравилаОбработкиДанных.xml:44)."""
+    old = "ДобавитьПОД_Должности_Отправка"
+    assert old in pilot()
+    code, out = _dry_run(pilot().replace(old, f"ДобавитьПОД_{name}"), tmp_path, capsys)
+    assert code == int(reason is not None)
+    assert ("ИТОГ OK" if reason is None else "ИТОГ ПРОГНОЗ НЕПОЛОН") in out
+    assert reason is None or f"ДобавитьПОД_{name}: {reason}" in out
+
+
+@pytest.mark.parametrize(("length", "code"), [(50, 0), (51, 1)])
+def test_dry_run_names_long_algorithm(
+    length: int, code: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Код алгоритма в КД 3 — 50 знаков (Catalogs/Алгоритмы.xml:43)."""
+    name = "А" * length
+    text = (
+        f"{pilot()}\n#Область Алгоритмы\n\nПроцедура {name}()\nБ = 1;\nКонецПроцедуры\n"
+        "#КонецОбласти\n"
+    )
+    result, out = _dry_run(text, tmp_path, capsys)
+    assert result == code
+    assert (f"алгоритм «{name}»: имя длиннее 50 знаков" in out) == bool(code)
+    assert "ИТОГ " + ("ПРОГНОЗ НЕПОЛОН" if code else "OK") in out
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("А" * 50, None),
+        ("А" * 51, "имя длиннее 50 знаков"),
+        ("А" * 50 + " ", "загрузчик прочтёт имя как"),
+        ("А;Б", "загрузчик прочтёт имя как «АБ»"),
+        ('А"Б;В', "загрузчик прочтёт имя как «А»"),
+        ('А"' + "В" * 51, "загрузчик прочтёт имя как «А»"),
+        ("КонецЕслиА", "загрузчик не узнает строку с именем"),
+    ],
+)
+def test_dry_run_names_renamed_predefined_rule(
+    name: str, reason: str | None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Имя ПКПД читается без «;» и крайних пробелов (ManagerModule.bsl:2473-2494)."""
+    head = "ПредопределенныхДанных(НаправлениеОбмена, ПравилаКонвертации) Экспорт"
+    assert head in pilot()
+    rule = (
+        "\nПравилоКонвертации = ПравилаКонвертации.Добавить();"
+        f'\nПравилоКонвертации.ИмяПКПД = "{name.replace(chr(34), chr(34) * 2)}";'
+    )
+    code, out = _dry_run(pilot().replace(head, head + rule), tmp_path, capsys)
+    assert code == int(reason is not None)
+    assert "ИТОГ " + ("ПРОГНОЗ НЕПОЛОН" if reason else "OK") in out
+    assert reason is None or f"ПКПД «{name}»: {reason}" in out
+
+
+def test_dry_run_reads_predefined_name_as_loader(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Строку с именем ПКПД загрузчик ищет с учётом регистра (ManagerModule.bsl:1698)."""
+    head = "ПредопределенныхДанных(НаправлениеОбмена, ПравилаКонвертации) Экспорт"
+    rule = "\nПравилоКонвертации = ПравилаКонвертации.Добавить();\nправилоКонвертации.имяПКПД = "
+    code, out = _dry_run(pilot().replace(head, f'{head}{rule}"Б";'), tmp_path, capsys)
+    assert code == 1 and "ПКПД «Б»: загрузчик не узнает строку с именем" in out
+
+
+@pytest.mark.parametrize(
+    ("tail", "read"),
+    [
+        ("", True),
+        ("Прочее", True),
+        ('Если НаправлениеОбмена = "Отправка" Тогда', False),
+        ('Если НаправлениеОбмена = "Получение" Тогда', False),
+        ("КонецЕсли", False),
+        ("КонецЕсли ПараметрСеанса_ВспомогательныеДанныеED.Получить(", True),
+        ('КонецЕсли Если НаправлениеОбмена = "Отправка" Тогда', False),
+    ],
+)
+def test_dry_run_predefined_line_follows_loader_branches(
+    tail: str, read: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Служебные части строки загрузчик проверяет раньше имени (ManagerModule.bsl:1682-1698)."""
+    head = "ПредопределенныхДанных(НаправлениеОбмена, ПравилаКонвертации) Экспорт"
+    rule = "\nПравилоКонвертации = ПравилаКонвертации.Добавить();\nПравилоКонвертации.ИмяПКПД = "
+    code, out = _dry_run(pilot().replace(head, f'{head}{rule}"А"; // {tail}'), tmp_path, capsys)
+    assert code == int(not read)
+    assert ("ПКПД «А»: загрузчик не узнает строку с именем" in out) == (not read)
+
+
+def test_dry_run_pod_among_algorithms_has_one_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Алгоритм загрузчик узнаёт раньше, чем разбирает имя (ManagerModule.bsl:894-899)."""
+    text = (
+        f"{pilot()}\n#Область Алгоритмы\nПроцедура ДобавитьПОД_Х_ПриОбработке(ПравилаОбработки)\n"
+        "А = 1;\nКонецПроцедуры\n#КонецОбласти\n"
+    )
+    code, out = _dry_run(text, tmp_path, capsys)
+    assert code == 1
+    assert "ДобавитьПОД_Х_ПриОбработке: загрузчик примет ПОД за алгоритм" in out
+    assert "имя содержит" not in out
 
 
 def test_result_format_roundtrip_and_rejects_malformed(tmp_path: Path) -> None:

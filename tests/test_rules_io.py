@@ -1,5 +1,6 @@
 """Импорт и экспорт правил КД 2 на ручных примерах (сценарии `exchange-rules-format`)."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -206,6 +207,44 @@ def test_format_defaults_in_source_are_dropped_on_export() -> None:
 def test_unsupported_format_is_rejected(text: str, found: str) -> None:
     with pytest.raises(RulesFormatError, match=found):
         load_rules(as_file(text))
+
+
+@pytest.mark.parametrize("load", [load_rules, load_exchange_rules, load_registration_rules])
+def test_kd2_message_instead_of_rules(load: Callable[[bytes], object]) -> None:
+    text = (
+        '<ФайлОбмена ВерсияФормата="2.0" ИмяКонфигурацииИсточника="А">'
+        "<ПравилаОбмена><ВерсияФормата>2.01</ВерсияФормата></ПравилаОбмена></ФайлОбмена>"
+    )
+    with pytest.raises(RulesFormatError, match="данные обмена") as caught:
+        load(text.encode())
+    for hint in ("из комплекта", "из макета плана обмена", "снятый из базы"):
+        assert hint in str(caught.value)
+
+
+def test_kd2_message_with_prefix() -> None:
+    """БСП узнаёт корень по локальному имени (БСП:7254)."""
+    with pytest.raises(RulesFormatError, match="данные обмена"):
+        load_rules('<м:ФайлОбмена xmlns:м="urn:test"/>'.encode())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<Message xmlns:msg="http://www.1c.ru/SSL/Exchange/Message"><msg:Header/></Message>',
+        '<msg:Message xmlns:msg="http://www.1c.ru/SSL/Exchange/Message"/>',
+    ],
+)
+def test_ed_message_instead_of_rules(text: str) -> None:
+    with pytest.raises(RulesFormatError, match="универсальный формат") as caught:
+        load_rules(text.encode())
+    assert "модуль менеджера" in str(caught.value)
+
+
+def test_platform_message_keeps_general_error() -> None:
+    """`Message` платформы — не универсальный формат: причину не угадываем."""
+    text = '<v8msg:Message xmlns:v8msg="http://v8.1c.ru/messages"/>'
+    with pytest.raises(RulesFormatError, match="Неподдерживаемый формат правил"):
+        load_rules(text.encode())
 
 
 def test_wrong_document_kind_is_rejected() -> None:

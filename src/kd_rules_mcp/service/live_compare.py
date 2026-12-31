@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from kd_rules_mcp.kd2.queries import tokens
 from kd_rules_mcp.live.codegen.compare import rows_code
-from kd_rules_mcp.live.compare import Comparison, EnumMap, Side, compare_sides, parse_side
-from kd_rules_mcp.live.compare_rules import PkoQueries, enum_map, pko_queries
+from kd_rules_mcp.live.compare import Comparison, EnumRules, Side, compare_sides, parse_side
+from kd_rules_mcp.live.compare_rules import PkoQueries, pko_queries
 from kd_rules_mcp.live.runs import execute
 from kd_rules_mcp.service.base import ServiceBase
 
@@ -91,13 +91,13 @@ class LiveCompareMixin(ServiceBase):
             raise ValueError("нужны либо запросы, либо rules_id и pko")
         with self._lock:
             built: PkoQueries | None = None
-            enums: EnumMap = {}
+            enums: dict[str, EnumRules] = {}
             if by_rules:
                 if not rules_id or not pko:
                     raise ValueError("rules_id и pko задаются вместе")
                 rules = self._exchange(rules_id)
                 built = pko_queries(rules, pko, source_where, target_where, chosen_key)
-                enums = enum_map(rules)
+                enums = built.enums
                 queries = (built.source, built.target)
                 chosen_key = built.key
             else:
@@ -117,6 +117,11 @@ class LiveCompareMixin(ServiceBase):
                 for title, query in zip(("источник", "приёмник"), queries, strict=True)
                 if _is_partial(query)
             ]
+            if built is not None and built.lost_search:
+                doubts.append(
+                    "ключ неполный: в него не вошли свойства поиска "
+                    f"{', '.join(built.lost_search)}; передайте key или source_query и target_query"
+                )
             live = cast("LiveMixin", self)
             accesses = live._live_pair(source, target)
             run = live._live_run("live_data_compare")

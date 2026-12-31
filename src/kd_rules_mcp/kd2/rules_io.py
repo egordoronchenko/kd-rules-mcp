@@ -126,12 +126,39 @@ def _read(source: bytes | Path) -> bytes:
     return source.read_bytes() if isinstance(source, Path) else source
 
 
+# Обычно корень `Message` без пространства имён; БСП принимает его с любым (XDTO:2314).
+ED_MESSAGE_NAMESPACE = "{http://www.1c.ru/SSL/Exchange/Message}"
+
+# Файлы, которые открывают вместо правил: сообщения обмена. Ключ — корень с пространством имён:
+# сообщения самой платформы (`{http://v8.1c.ru/messages}Message`) — не универсальный формат.
+MESSAGE_ROOTS = {
+    # БСП:4462, БСП:7254.
+    "ФайлОбмена": (
+        "«ФайлОбмена» — это данные обмена (сообщение), а не правила. Откройте файл правил обмена"
+        " «ПравилаОбмена»: из комплекта правил, из макета плана обмена в выгрузке конфигурации или"
+        " снятый из базы (live_rules_dump)"
+    ),
+    # XDTO:5955.
+    "Message": (
+        "«Message» — это сообщение обмена через универсальный формат, а не правила «Конвертации"
+        " данных 2». Правила такого обмена — общий модуль менеджера обмена: откройте его ed_open"
+    ),
+}
+
+
 def load_rules(source: bytes | Path) -> ExchangeRules | RegistrationRules:
     """Импорт файла правил обмена или регистрации (вид — по корневому элементу)."""
     raw = _read(source)
     root = parse_xml(raw)
     root_tag = str(root.tag)
     root_kind = ROOT_KINDS.get(root_tag)
+    # Корень `ФайлОбмена` БСП узнаёт по локальному имени, с любым префиксом (БСП:7254).
+    local = root_tag.rpartition("}")[2]
+    message = MESSAGE_ROOTS.get(
+        local if local == "ФайлОбмена" else root_tag.removeprefix(ED_MESSAGE_NAMESPACE)
+    )
+    if message is not None:
+        raise RulesFormatError(message)
     version_element = root.find("ВерсияФормата")
     version = (version_element.text or "") if version_element is not None else ""
     if root_kind is None or version.strip() != SUPPORTED_FORMAT_VERSION:

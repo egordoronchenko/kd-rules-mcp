@@ -17,8 +17,9 @@ QUERY = "ВЫБРАТЬ Т.Код КАК К, Т.Имя КАК И ИЗ Справ
 class Database:
     """Отвечает заготовленными строками и помнит код, который ей послали."""
 
-    def __init__(self, *rows, columns=("К", "И")):
+    def __init__(self, *rows, columns=("К", "И"), types=None):
         self.rows, self.columns, self.codes = rows, columns, []
+        self.types = types or []
 
     def execute(self, code: str) -> str:
         assert not any(mark in code for mark in ("\r", "\n", "//"))
@@ -28,7 +29,7 @@ class Database:
                 "columns": list(self.columns),
                 "count": len(self.rows),
                 "rows": [list(row) for row in self.rows],
-                "types": [],
+                "types": list(self.types),
                 "refs": {},
                 "read_at": "2026-12-22T10:00:00",
             },
@@ -214,3 +215,153 @@ def test_by_rules_returns_queries(service):
     assert result["by_field"] == {"ИНН": {"different": 1, "uncertain": 0}}
     assert literal(result["queries"]["source"]) in source.codes[0]
     assert result["skipped"] == [] and result["verdict"] == "differences"
+
+
+def _rules_file(tmp_path: Path, name: str, body: str) -> Path:
+    path = tmp_path / "workspace" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        "<ПравилаОбмена><ВерсияФормата>2.01</ВерсияФормата>"
+        "<Источник>А</Источник><Приемник>Б</Приемник>"
+        f"<ПравилаКонвертацииОбъектов>{body}</ПравилаКонвертацииОбъектов>"
+        "</ПравилаОбмена>",
+        encoding="utf-8",
+    )
+    return path
+
+
+_CATALOG = "<Источник>СправочникСсылка.А</Источник><Приемник>СправочникСсылка.Б</Приемник>"
+_SEARCH = (
+    '<Свойство Поиск="true"><Источник Имя="Код" Вид="Реквизит"/>'
+    '<Приемник Имя="Код" Вид="Реквизит"/></Свойство>'
+)
+_KIND = (
+    '<Свойство><Источник Имя="Вид" Вид="Реквизит"/>'
+    '<Приемник Имя="Вид" Вид="Реквизит"/>'
+    "<КодПравилаКонвертации>Виды</КодПравилаКонвертации></Свойство>"
+)
+
+
+def _enum_rule(code: str, *pairs: tuple[str, str]) -> str:
+    values = "".join(
+        f"<Значение><Источник>{left}</Источник><Приемник>{right}</Приемник></Значение>"
+        for left, right in pairs
+    )
+    return (
+        f"<Правило><Код>{code}</Код>"
+        "<Источник>ПеречислениеСсылка.Виды</Источник>"
+        "<Приемник>ПеречислениеСсылка.Виды</Приемник>"
+        f"<Значения>{values}</Значения></Правило>"
+    )
+
+
+def _owner_rule(*properties: str, extra: str = "") -> str:
+    return (
+        f"<Правило><Код>П</Код>{_CATALOG}{extra}"
+        f"<Свойства>{''.join(properties)}</Свойства></Правило>"
+    )
+
+
+def test_enum_translation_of_other_rule_is_ignored_via_service(service, tmp_path):
+    path = _rules_file(
+        tmp_path,
+        "p9.xml",
+        _owner_rule(_SEARCH, _KIND)
+        + _enum_rule("Виды", ("А", "Б"))
+        + _enum_rule("Другие", ("В", "Г")),
+    )
+    project = service.rules_open(str(path))["project_id"]
+    source = Database(["s1", [0, "В"]], columns=("Код", "Вид"), types=["Перечисление.Виды"])
+    target = Database(["s1", [0, "Г"]], columns=("Код", "Вид"), types=["Перечисление.Виды"])
+    connect(service, source, target)
+    result = service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П")
+    assert result["verdict"] != "match"
+    assert result["rows"]["items"][0]["fields"]["Вид"]["reason"] == "no_translation"
+
+
+def test_enum_no_translation_same_name_is_uncertain_via_service(service, tmp_path):
+    path = _rules_file(
+        tmp_path,
+        "p1.xml",
+        _owner_rule(_SEARCH, _KIND) + _enum_rule("Виды", ("А", "Б")),
+    )
+    project = service.rules_open(str(path))["project_id"]
+    side = Database(["s1", [0, "В"]], columns=("Код", "Вид"), types=["Перечисление.Виды"])
+    connect(service, side, side)
+    result = service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П")
+    assert result["verdict"] == "uncertain"
+    assert result["rows"]["items"][0]["fields"]["Вид"]["reason"] == "no_translation"
+
+
+def test_enum_translation_not_changed_by_foreign_rule_via_service(service, tmp_path):
+    own = _rules_file(
+        tmp_path, "p10a.xml", _owner_rule(_SEARCH, _KIND) + _enum_rule("Виды", ("А", "Б"))
+    )
+    both = _rules_file(
+        tmp_path,
+        "p10b.xml",
+        _owner_rule(_SEARCH, _KIND)
+        + _enum_rule("Виды", ("А", "Б"))
+        + _enum_rule("Другие", ("В", "Г")),
+    )
+    side = Database(["s1", [0, "В"]], columns=("Код", "Вид"), types=["Перечисление.Виды"])
+    connect(service, side, side)
+    first = service.live_data_compare(
+        "bp.dev", "do.dev", rules_id=service.rules_open(str(own))["project_id"], pko="П"
+    )
+    second = service.live_data_compare(
+        "bp.dev", "do.dev", rules_id=service.rules_open(str(both))["project_id"], pko="П"
+    )
+    assert first["verdict"] == second["verdict"] == "uncertain"
+    assert first["rows"]["items"][0]["fields"]["Вид"]["reason"] == "no_translation"
+    assert second["rows"]["items"][0]["fields"]["Вид"]["reason"] == "no_translation"
+
+
+def _lost_key_rules(tmp_path: Path, name: str) -> Path:
+    number = (
+        '<Свойство Поиск="true"><Источник Имя="Номер" Вид="Реквизит"/>'
+        '<Приемник Имя="Номер" Вид="Реквизит"/>'
+        "<ПриВыгрузке>Значение = 1;</ПриВыгрузке></Свойство>"
+    )
+    date = (
+        '<Свойство Поиск="true"><Источник Имя="Дата" Вид="Реквизит"/>'
+        '<Приемник Имя="Дата" Вид="Реквизит"/></Свойство>'
+    )
+    field = (
+        '<Свойство><Источник Имя="Имя" Вид="Реквизит"/>'
+        '<Приемник Имя="Имя" Вид="Реквизит"/></Свойство>'
+    )
+    return _rules_file(tmp_path, name, _owner_rule(number, date, field))
+
+
+def test_lost_key_is_uncertain(service, tmp_path):
+    path = _lost_key_rules(tmp_path, "lost.xml")
+    project = service.rules_open(str(path))["project_id"]
+    side = Database(["d2026-12-01T10:00:00", "sраз"], columns=("Дата", "Имя"))
+    connect(service, side, side)
+    result = service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П")
+    assert result["verdict"] == "uncertain"
+    assert result["key"] == ["Дата"]
+    assert any("Номер" in reason and "ключ неполный" in reason for reason in result["reasons"])
+    assert any("Номер" in note and "ключ неполный" in note for note in result["notes"])
+
+
+def test_explicit_key_is_match(service, tmp_path):
+    path = _lost_key_rules(tmp_path, "explicit.xml")
+    project = service.rules_open(str(path))["project_id"]
+    side = Database(["d2026-12-01T10:00:00", "sраз"], columns=("Дата", "Имя"))
+    connect(service, side, side)
+    result = service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П", key=["Дата"])
+    assert result["verdict"] == "match"
+    assert not any("ключ неполный" in reason for reason in result["reasons"])
+
+
+def test_lost_key_keeps_differences(service, tmp_path):
+    path = _lost_key_rules(tmp_path, "diff.xml")
+    project = service.rules_open(str(path))["project_id"]
+    source = Database(["d2026-12-01T10:00:00", "sраз"], columns=("Дата", "Имя"))
+    target = Database(["d2026-12-01T10:00:00", "sиное"], columns=("Дата", "Имя"))
+    connect(service, source, target)
+    result = service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П")
+    assert result["verdict"] == "differences"
+    assert any("Номер" in reason and "ключ неполный" in reason for reason in result["reasons"])

@@ -1150,11 +1150,17 @@ class _Reader:
     def pkpd_preamble(self, body: tuple[Statement, ...]) -> int:
         """Число операторов преамбулы генератора версии 3 в начале тела, иначе 0.
 
-        reference/kd3-cfg/DataProcessors/ВыгрузкаМодуля/Ext/ObjectModule.bsl:1023–1036.
+        reference/kd3-cfg/DataProcessors/ВыгрузкаМодуля/Ext/ObjectModule.bsl:1023–1036; короткая
+        форма — reference/kd3-cfg-3.1.6.18, тот же модуль, 1034–1052. Длинная проверяется первой:
+        короткая — её начало. Обрывок длинной остаётся в теле, и `pkpd` назовёт его неизвестным.
         """
-        expected = [normalized(tokenize(text)) for text in forms.PKPD_PREAMBLE_V3]
-        actual = [normalized(st.tokens) for st in body[: len(expected)]]
-        return len(expected) if self.version == 3 and actual == expected else 0
+        if self.version != 3:
+            return 0
+        for form in (forms.PKPD_PREAMBLE_V3, forms.PKPD_PREAMBLE_V3_SHORT):
+            expected = [normalized(tokenize(text)) for text in form]
+            if [normalized(st.tokens) for st in body[: len(expected)]] == expected:
+                return len(expected)
+        return 0
 
     def parameters(self, block: _RoutineBlock) -> list[Parameter]:
         result: list[Parameter] = []

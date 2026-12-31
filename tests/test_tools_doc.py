@@ -130,7 +130,8 @@ def test_tool_schema_context_budget(tmp_path: Path) -> None:
     # live_data_compare (сверка данных двух баз) — 1520 знаков при однословных описаниях полей.
     # handlers_extension_build — 1037 знаков при однословных описаниях полей.
     # workspace_list — около 560 знаков, expected_sha256 и file_changed у rules_save — около 190.
-    assert len(serialized) <= 67_950, f"Схемы: {len(serialized)} знаков"
+    # rules_trace property — 147 знаков схемы и короткой фразы описания.
+    assert len(serialized) <= 68_097, f"Схемы: {len(serialized)} знаков"
     descriptions = sum(len(tool.description or "") for tool in tools)
     assert descriptions >= 6_000, f"Описания инструментов: {descriptions} знаков"
     for tool in tools:

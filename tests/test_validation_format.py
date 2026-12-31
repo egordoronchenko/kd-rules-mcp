@@ -10,6 +10,7 @@ from kd_rules_mcp.validation.format import (
     DANGLING_REF,
     DUPLICATE_CODE,
     DUPLICATE_NAME,
+    NESTED_GROUP,
     REQUIRED,
     UNKNOWN_ATTR,
     UNKNOWN_TAG,
@@ -384,6 +385,24 @@ def test_dangling_pvd_pks_and_parameter_are_errors() -> None:
     assert "ПВД «Выгрузка»" in addresses
     assert "параметр «П1»" in addresses
     assert any(address.startswith("ПКО «А» / ПКС ") for address in addresses)
+
+
+@pytest.mark.parametrize("flag", ["", ' Отключить="true"'])
+def test_group_inside_group_is_error(flag: str) -> None:
+    """Вложенную группу загрузчик не разбирает (БСП:5162-5234, 5500-5514)."""
+    inner = f"<Группа{flag}><Код>2</Код></Группа>"
+    second = "<Группа><Код>3</Код></Группа>"
+    nested = ["ПКО «А» / ПКС #1/#1", "ПКО «А» / ПКС #1/#2"]
+    for groups, addresses in (
+        (f"<Группа><Код>1</Код>{inner}{second}</Группа>", nested),
+        (inner + second, []),
+    ):
+        rule = _pko("А", "Номенклатура", 1, extra=f"<Свойства>{groups}</Свойства>")
+        text = f"<ПравилаКонвертацииОбъектов>{rule}</ПравилаКонвертацииОбъектов>"
+        issues = _issues(check_format(_exchange(text)), NESTED_GROUP)
+        assert [(issue.address, issue.level) for issue in issues] == [
+            (address, Level.ERROR) for address in addresses
+        ]
 
 
 def test_empty_conversion_code_is_not_dangling() -> None:
