@@ -42,6 +42,7 @@ from kd_rules_mcp.live.runs import (
 )
 from kd_rules_mcp.projects import LocalSettings, ProjectConfigError
 from kd_rules_mcp.service.base import ServiceBase
+from kd_rules_mcp.service.message import run_message_view
 from kd_rules_mcp.service.structures import _extension_list
 from kd_rules_mcp.service.views import project_structure_id
 
@@ -1173,6 +1174,8 @@ class LiveMixin(ServiceBase):
                 return data
 
             message = run.stage("ВЫГРУЗКА", export)
+            # Не стадия: «объекта нет» бывает и правильным ответом отбора, итог прогона не меняется.
+            sent = run_message_view(message, object, ref)
 
             def load():
                 with uploaded(ta, message, run, self.live_chunk_size, extension="xml") as path:
@@ -1198,7 +1201,7 @@ class LiveMixin(ServiceBase):
                     return report
 
                 found = run.stage("ЗАПРОС", check)
-            return run.result(message_path=message_file, query=found)
+            return run.result(message_path=message_file, query=found, **sent)
 
     def live_registration_check(
         self,

@@ -217,7 +217,7 @@ def test_kd2_message_instead_of_rules(load: Callable[[bytes], object]) -> None:
     )
     with pytest.raises(RulesFormatError, match="данные обмена") as caught:
         load(text.encode())
-    for hint in ("из комплекта", "из макета плана обмена", "снятый из базы"):
+    for hint in ("из комплекта", "из макета плана обмена", "снятый из базы", "message_read"):
         assert hint in str(caught.value)
 
 

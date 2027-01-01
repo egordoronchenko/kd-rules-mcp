@@ -66,6 +66,7 @@ from kd_rules_mcp.errors import (
     FileLinkNotFoundError,
     Kd2Error,
     LiveError,
+    MessageFormatError,
     ObjectNotFoundError,
     PreviewRequiredError,
     ProjectNotFoundError,
@@ -132,6 +133,7 @@ ERROR_CODES: tuple[tuple[type[Exception], str], ...] = (
     (PreviewRequiredError, "preview_required"),
     (RuleEditError, "edit_rejected"),
     (RulesFormatError, "rules_format"),
+    (MessageFormatError, "message_format"),
     (StructureFormatError, "structure_format"),
     (ProjectConfigError, "project_config"),
     (ReferenceUnavailableError, "reference_unavailable"),
@@ -224,6 +226,7 @@ TOOL_EFFECTS: dict[str, tuple[str, str]] = {
     ),
     "handlers_locate": ("read", ""),
     "rules_trace": ("read", ""),
+    "message_read": ("read", ""),
     "handlers_queries": ("read", ""),
     "handlers_search": ("read", ""),
     "handlers_read": ("read", ""),
@@ -1505,6 +1508,24 @@ def create_server(service: Kd2Service) -> MCPServer:
         Details: docs/tools.md."""
         return await call(
             service.rules_trace, project_id, object, direction, depth, offset, limit, property
+        )
+
+    @server.tool()
+    async def message_read(
+        path: Annotated[str, Field(description="Message XML")],
+        object: Annotated[str | None, Field(description="Object type or ПКО code")] = None,
+        ref: Annotated[str | None, Field(description="Source UUID")] = None,
+        property: Annotated[str | None, Field(description="Attribute or Table.Attribute")] = None,
+        project_id: Annotated[
+            str | None, Field(description="Rules project: source attribute names")
+        ] = None,
+        offset: Offset = 0,
+        limit: Limit = 50,
+    ) -> dict[str, Any]:
+        """Read a saved KD 2 message (ФайлОбмена): summary; object form whole, reference_only,
+        deleted, absent, uncertain; attribute state value, empty, missing."""
+        return await call(
+            service.message_read, path, object, ref, property, project_id, offset, limit
         )
 
     @server.tool()

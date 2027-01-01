@@ -40,6 +40,7 @@ from kd_rules_mcp.validation.structure import (
 )
 
 _type_name = object_name
+_PROPERTY_PKO_FIELDS = ("address", "code", "source", "target", "reference_only", "unreachable")
 
 
 class ReviewMixin(ServiceBase):
@@ -589,6 +590,22 @@ class ReviewMixin(ServiceBase):
             )
             stops = traced_property["stops"]
             shown = page_limit(limit)
+            # Вопрос об одном реквизите: от связанных правил остаётся число.
+            for section in ("calls", "cascades", "events"):
+                result[section] = {"total": result[section]["total"], "omitted": True}
+            result["pko"] = slice_rows(
+                [
+                    {name: row[name] for name in _PROPERTY_PKO_FIELDS}
+                    for row in unique_pko
+                    if pko_depth.get(str(row["address"]), 0) == 0
+                ],
+                offset,
+                limit,
+            )
+            result["note"] = (
+                "С property разделы calls, cascades, events — только число, pko — только правила"
+                " самого объекта (глубина 0); полностью их даёт тот же вызов без property"
+            )
             result["property"] = {
                 "name": traced_property["name"],
                 "rules": slice_rows(traced_property["rules"], offset, limit),

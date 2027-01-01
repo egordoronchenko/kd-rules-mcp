@@ -212,7 +212,7 @@
 - Папки живых правил (`rules_dir`) и выгрузки расширений подключаются к контейнеру только на чтение — запись
   закрыта и на уровне Docker.
 - Остаётся всё чтение: структуры, `rules_open` → `rules_overview`, `rules_list`, `rules_get`, `rules_trace`,
-  `rules_diff`, `handlers_*`, `ed_open` → `ed_list`, `ed_get`, `ed_trace`, `rules_validate`, `ed_validate`.
+  `rules_diff`, `message_read`, `handlers_*`, `ed_open` → `ed_list`, `ed_get`, `ed_trace`, `rules_validate`, `ed_validate`.
 - Рабочая папка сервера остаётся на запись: `rules_open` кладёт туда снимок проекта, без него правила не
   прочитать. Правки (`rule_update` и другие) меняют только снимок — сохранить их в проект нечем. Если они
   мешают, скройте их ещё и `disable_tools: [rule_*, pko_*]`.

@@ -22,6 +22,7 @@ from kd_rules_mcp.service.live import LiveMixin
 from kd_rules_mcp.service.live_compare import LiveCompareMixin
 from kd_rules_mcp.service.live_format import LiveFormatMixin
 from kd_rules_mcp.service.matching import MatchingMixin
+from kd_rules_mcp.service.message import MessageMixin
 from kd_rules_mcp.service.paths import PathMap, Settings
 from kd_rules_mcp.service.reference import ReferenceMixin
 from kd_rules_mcp.service.registration_retarget import RegistrationRetargetMixin
@@ -40,6 +41,7 @@ class Kd2Service(
     LiveFormatMixin,
     LiveCompareMixin,
     LiveMixin,
+    MessageMixin,
     ExchangesMixin,
     ReviewMixin,
     ReferenceMixin,

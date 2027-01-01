@@ -164,6 +164,10 @@ class RulesFormatError(Kd2Error):
     """Rules file cannot be parsed or is outside the KD 2 format."""
 
 
+class MessageFormatError(Kd2Error):
+    """File is not a readable KD 2 exchange message (ФайлОбмена)."""
+
+
 class StructureFormatError(Kd2Error):
     """Configuration structure cannot be parsed or is not the expected dump."""
 

@@ -1072,3 +1072,78 @@ def test_missing_rule_by_type_speaks_of_filled_value(tmp_path: Path) -> None:
     assert stop["reason"] == "rule_missing"
     assert "заполненное значение пропускается" in stop["message"]
     assert stop["evidence"] == ["БСП:12436-12458", "БСП:12464-12495"]
+
+
+def _linked(count: int) -> str:
+    """Заказ ссылается на `count` справочников, у каждого — своё ПКО и ссылка на следующий."""
+    names = [f"Связь{number}" for number in range(count)]
+    links = "".join(
+        _pks(str(i), name, name, source_type=f"СправочникСсылка.{name}", rule=name)
+        for i, name in enumerate(names)
+    )
+    body = _pko("Заказ", "ДокументСсылка.Заказ", "ДокументСсылка.Заказ", links)
+    for i, name in enumerate(names):
+        after = names[i + 1] if i + 1 < count else name
+        body += _pko(
+            name,
+            f"СправочникСсылка.{name}",
+            f"СправочникСсылка.{name}",
+            _pks("1", "Далее", "Далее", source_type=f"СправочникСсылка.{after}", rule=after),
+        )
+    return _wrap(body, _pvd("Заказы", "ДокументСсылка.Заказ", "Заказ"))
+
+
+def test_short_answer_counts_related_rules(tmp_path: Path) -> None:
+    service, pid = _open(tmp_path, _linked(12))
+    full = service.rules_trace(pid, "Заказ")
+    short = service.rules_trace(pid, "Заказ", property="Связь3")
+    for section in ("calls", "cascades", "events"):
+        assert short[section] == {"total": full[section]["total"], "omitted": True}
+    assert full["cascades"]["total"] > 12 and full["pko"]["total"] == 13
+    assert short["pko"]["items"] == [
+        {
+            "address": "ПКО «Заказ»",
+            "code": "Заказ",
+            "source": "ДокументСсылка.Заказ",
+            "target": "ДокументСсылка.Заказ",
+            "reference_only": False,
+            "unreachable": False,
+        }
+    ]
+    for section in ("branches", "registration", "object", "found", "depth_limited"):
+        assert short[section] == full[section]
+    assert "без property" in short["note"]
+
+
+def test_short_answer_keeps_the_stop_in_a_related_rule(tmp_path: Path) -> None:
+    """Связанное ПКО в ответ не вошло, но раздел `property` называет его, ПКС и причину."""
+    xml = _wrap(
+        _pko(
+            "Заказ",
+            "ДокументСсылка.Заказ",
+            "ДокументСсылка.Заказ",
+            _pks("1", "Лицо", "Лицо", source_type="СправочникСсылка.Лица", rule="Лица"),
+        )
+        + _pko(
+            "Лица",
+            "СправочникСсылка.Лица",
+            "СправочникСсылка.Лица",
+            _pks("1", "ИНН", "ИНН", source_type="Строка", disabled=True),
+        ),
+        _pvd("Заказы", "ДокументСсылка.Заказ", "Заказ"),
+    )
+    service, pid = _open(tmp_path, xml)
+    result = service.rules_trace(pid, "Заказ", property="ИНН")
+    assert [row["code"] for row in result["pko"]["items"]] == ["Заказ"]
+    row = result["property"]["rules"]["items"][0]
+    assert (row["pko"], row["address"]) == ("Лица", "ПКО «Лица» / ПКС ИНН")
+    assert result["property"]["stops"]
+
+
+def test_answer_without_property_has_no_short_marks(tmp_path: Path) -> None:
+    service, pid = _open(tmp_path, _linked(3))
+    result = service.rules_trace(pid, "Заказ")
+    assert "note" not in result and "property" not in result
+    for section in ("calls", "cascades", "events"):
+        assert set(result[section]) == {"items", "total", "offset", "limit", "has_more"}
+    assert {"validation_evidence", "checks"} <= set(result["pko"]["items"][0])

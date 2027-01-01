@@ -81,6 +81,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "handlers_extension_build",
         "handlers_locate",
         "rules_trace",
+        "message_read",
         "handlers_queries",
         "handlers_search",
         "handlers_read",
