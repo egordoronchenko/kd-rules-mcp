@@ -21,6 +21,7 @@ from kd_rules_mcp.service.generate import GenerateMixin
 from kd_rules_mcp.service.live import LiveMixin
 from kd_rules_mcp.service.live_compare import LiveCompareMixin
 from kd_rules_mcp.service.live_format import LiveFormatMixin
+from kd_rules_mcp.service.live_scenario import LiveScenarioMixin
 from kd_rules_mcp.service.matching import MatchingMixin
 from kd_rules_mcp.service.message import MessageMixin
 from kd_rules_mcp.service.paths import PathMap, Settings
@@ -39,6 +40,7 @@ class Kd2Service(
     FileLinksMixin,
     WorkspaceListMixin,
     LiveFormatMixin,
+    LiveScenarioMixin,
     LiveCompareMixin,
     LiveMixin,
     MessageMixin,

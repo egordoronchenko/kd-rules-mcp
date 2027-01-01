@@ -1,6 +1,7 @@
 """Пакет из файла и единый комплект; сравнение всех байтов и карта URI."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,11 +26,29 @@ from kd_rules_mcp.authoring.ed.manifest import json_bytes, manager_decision_hash
 from kd_rules_mcp.authoring.ed.model import AuthoringPreconditionError, ExtensionIdentity
 from kd_rules_mcp.authoring.ed.xml_dump import ManagerHost, profile_template, read_description
 from kd_rules_mcp.ed.writer import new_manager, render
+from kd_rules_mcp.ed.writer_model import unpack_json
 from tests.data.ed.format_package.model import OWN, sample_model
 from tests.test_ed_format_package import declaration_model, write_files
 from tests.test_ed_writer import execute
 from tests.test_ed_writer_delivery import PLAN, build_kit
 from tests.test_ed_writer_tables import table_model
+
+
+def unpacked_model(data: bytes) -> bytes:
+    """Снимок модели без сжатия: байты zlib зависят от сборки (zlib-ng сжимает иначе)."""
+    return json_bytes({name: unpack_json(value) for name, value in json.loads(data).items()})
+
+
+def stable_hashes(files: Mapping[str, bytes]) -> dict[str, str]:
+    """Хеши файлов комплекта, одинаковые при любой zlib: модель распакована и в манифесте тоже."""
+    packed, model = files["manager.ed.json"], unpacked_model(files["manager.ed.json"])
+    manifest = files["manifest.json"]
+    assert sha256(packed).encode() in manifest
+    manifest = manifest.replace(sha256(packed).encode(), sha256(model).encode())
+    return {
+        path: sha256(data)
+        for path, data in {**files, "manager.ed.json": model, "manifest.json": manifest}.items()
+    }
 
 
 def combined_kit(declaration, *, package=None, model=None, **kwargs):
@@ -62,7 +81,7 @@ def combined_kit(declaration, *, package=None, model=None, **kwargs):
 
 def test_without_format_package_baseline_after_install_instruction_fix():
     # Версия без шаблона инструкции (15.10): сдвинулись Configuration.xml, инструкция, manifest.
-    assert {p: sha256(b) for p, b in build_kit().files.items()} == {
+    assert stable_hashes(build_kit().files) == {
         "extension/CommonModules/кд3м_PilotManager.xml": (
             "055835b7f0ed63ecead337cf4139d8c31839314f9ba8ed9c717ec8fe105aba80"
         ),
@@ -82,8 +101,8 @@ def test_without_format_package_baseline_after_install_instruction_fix():
             "16594f5fedd17f8010f7f1ad55990eaf9d4a4f2cdacd4d10f3b00f7ba87d163d"
         ),
         "instruction.md": "29d35e970be6c5122f84e041578a65e40aa8e5f0c47b0c08ce4083da791a93f5",
-        "manager.ed.json": "9b6e7cc4924401cf51e5565e6eb0acf63919b82d23c109f3333aa5716a421b4a",
-        "manifest.json": "7116cc743fc564cfc42b604ddee995def73f290081b4272d76bb91d69a61dc79",
+        "manager.ed.json": "160253db7d6cb0a003e2fa7695a06c7ee16ecc8c1142ee7d93f4b7876dbaba49",
+        "manifest.json": "9a4d1a7e5921ef6b29478ef025da2f908d1db22cab392c2e2e55be61463db8d1",
         "source-map.json": "9106acf4b1a88b5bbfe9aa30fc774a839a465b79003b5fc12c2962f6ca7eb88e",
     }
 
@@ -138,8 +157,8 @@ def test_multiple_packages_hooks_hashes_and_singleton_compatibility(tmp_path: Pa
     from kd_rules_mcp.authoring.ed.manifest import json_bytes
 
     # Все байты комплекта до #76 (версия без шаблона инструкции, 15.10), включая manifest.
-    assert sha256(json_bytes({p: sha256(b) for p, b in singleton.files.items()})) == (
-        "605dabe0676c957c9edfab23e1ae0e919e7fe4aa38e094bd008e262039ebd09d"
+    assert sha256(json_bytes(stable_hashes(singleton.files))) == (
+        "f3a71ba7a123a7a5eb2b1dc6f747beeb5147ead3ffd044dae3319b7eb1282b38"
     )
     assert singleton.files == combined_kit(declaration, package=(first,)).files
     kit = combined_kit(declaration, package=(first, second))

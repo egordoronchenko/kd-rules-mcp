@@ -79,6 +79,12 @@
 | | `service/ed_authoring.py`, `service/ed_authoring_views.py` | Два инструмента авторинга: открытые снимки, ограниченный кэш входов, страницы, подтверждения и запись комплекта только в рабочую папку | |
 | | `service/checks.py` | `rules_validate`, выгрузка и поиск обработчиков | |
 | | `service/message.py` | `message_read`: путь, перевод имени реквизита по открытым правилам, советы; поле `message_object` прогона `live_exchange_run` | |
+| | `live/compare.py`, `live/compare_rows.py`, `live/related.py` | Сверка выборок `live_data_compare`: одна строка к одной; строки внутри объекта — вычитание и пары только по `row_key`; тот же ли это связанный объект. Чистые функции, итог не зависит от порядка строк | поиск объектов — БСП:8075–8761 |
+| | `live/compare_rules.py`, `live/compare_tables.py`, `live/link_rules.py`, `live/rule_columns.py` | Запросы сверки по ПКО и группе табличной части, причины пропуска колонок, служебные колонки полей поиска | |
+| | `service/live_compare.py`, `service/compare_read.py` | Инструмент `live_data_compare` и чтение: две выборки, при ссылках с разными UUID — ещё запрос к регистру соответствий приёмника. Ими же пользуется сценарий | |
+| | `live/scenario.py`, `live/scenario_checks.py` | Файл сценария: строгий разбор, канонический вид, хеш утверждения; ожидания и исход — чистые функции над прочитанным. Доступа к базам нет | |
+| | `service/live_scenario.py`, `service/scenario_state.py`, `service/scenario_run.py` | `live_scenario_save`, `live_scenario_run`: состояние баз и препятствия, предпросмотр, исполнение шагов и завершение. Обмен — тот же код, что у `live_exchange_run`; код записи — `live/codegen/record.py`, метка проверяется в одном вызове с записью | БСП:7526–7547, 1752–1770 |
+| | `scenario.py` | Команда `python -m kd_rules_mcp.scenario`: те же методы сервиса, коды выхода 0–3 | |
 | | `service/generate.py` | Правила регистрации и черновик корреспондента | |
 | | `service/views.py` | Представления ответов | |
 | Транспорт | `server.py` | Регистрация инструментов в `MCPServer`, описания параметров, коды ошибок → JSON в `ToolError`, вызов в рабочем потоке, запуск по HTTP | |
@@ -295,7 +301,8 @@ server.py (MCP, streamable HTTP /mcp) ──→ service/ (Kd2Service, PathMap, S
   инструменты сервера: в контейнере Linux нет ни платформы, ни COM. Они остаются скриптами `kdbase/`. Ветка
   сервера данных `bsp_check` и `exchange_check setup`/`run` — тонкие CLI над тем же слоем `live/`, что и
   инструменты `live_rules_check`, `live_nodes_setup`, `live_exchange_run`. Сверка данных двух баз
-  (`live_data_compare`) — только инструментом. Обмен через универсальный формат
+  (`live_data_compare`) — только инструментом; повтор сохранённой проверки — инструментом `live_scenario_run` или
+  командой пакета `python -m kd_rules_mcp.scenario`. Обмен через универсальный формат
   (`ed_exchange_check`) и сценарии `delete`/`register` пока только скриптами.
 - **Вызов синтакс-чекера.** Сервер выносит обработчики в файлы и отдаёт карту строк; проверку запускает агент
   своими серверами MCP для 1С.

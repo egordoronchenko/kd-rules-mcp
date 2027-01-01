@@ -9,6 +9,7 @@ import yaml
 from kd_rules_mcp.errors import LiveBaseRefusedError, LiveStageError
 from kd_rules_mcp.live.response import literal
 from kd_rules_mcp.service import Kd2Service, Settings
+from tests.compare_rules_xml import SYNC, group, pko, pks, search, tag, write_rules
 
 RULES = Path(__file__).parent / "data" / "exchange_rules.xml"
 QUERY = "ВЫБРАТЬ Т.Код КАК К, Т.Имя КАК И ИЗ Справочник.А КАК Т"
@@ -365,3 +366,198 @@ def test_lost_key_keeps_differences(service, tmp_path):
     result = service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П")
     assert result["verdict"] == "differences"
     assert any("Номер" in reason and "ключ неполный" in reason for reason in result["reasons"])
+
+
+# --- Строки табличной части и связанные объекты -----------------------------------------------
+
+ONE, TWO = (f"{digit * 8}-0000-0000-0000-000000000000" for digit in "ab")
+MONEY = "СправочникСсылка.Валюты", "СправочникСсылка.Деньги"
+
+
+class Linked(Database):
+    """Ссылки с именами; на чтение узлов и соответствий отвечает `mapping`."""
+
+    def __init__(self, *rows, mapping=None, **kwargs):
+        super().__init__(*rows, **kwargs)
+        self.mapping = mapping
+
+    def execute(self, code: str) -> str:
+        if '"own"' in code:
+            self.codes.append(code)
+            return 'OK {"own": [["Обмен", "01"]]}'
+        if "СоответствияОбъектовИнформационныхБаз" in code:
+            self.codes.append(code)
+            return "OK " + json.dumps(self.mapping)
+        answer = json.loads(super().execute(code)[3:])
+        answer["refs"] = {str(n): {ONE: "RUB", TWO: "руб."} for n in range(len(self.types))}
+        return "OK " + json.dumps(answer, ensure_ascii=False)
+
+
+def _order(service, tmp_path, *more, money=(), extra="", table_extra=""):
+    lines = group(
+        "Товары",
+        "Запасы",
+        pks("Товар", type="Строка"),
+        pks("Кол", type="Число"),
+        *more,
+        extra=table_extra,
+    )
+    path = write_rules(
+        tmp_path / "workspace" / "order.xml",
+        pko("Заказ", "ДокументСсылка.Заказ", "ДокументСсылка.Заявка", lines, extra=SYNC),
+        pko("Валюты", *MONEY, *money, extra=extra),
+    )
+    return {"rules_id": service.rules_open(str(path))["project_id"], "pko": "Заказ"}
+
+
+def _line(name, count, *more, owner=ONE):
+    return [[0, owner], f"s{name}", f"n{count}", *more]
+
+
+def _lines(*rows, more=(), **kwargs):
+    return Linked(
+        *rows, columns=("Ссылка", "Товар", "Кол", *more), types=["Документ.Заказ"], **kwargs
+    )
+
+
+def test_table_rows_answer_and_report(service, tmp_path):
+    """Потерянная строка названа в ответе и в отчёте; служебного в полях нет."""
+    given = _order(service, tmp_path)
+    source, target = _lines(_line("а", 1), _line("б", 2)), _lines(_line("а", 1))
+    connect(service, source, target)
+    result = service.live_data_compare("bp.dev", "do.dev", **given, table="запасы")
+    assert result["verdict"] == "differences" and result["table"] == "Запасы"
+    assert (result["key"], result["row_key"]) == (["Ссылка"], [])
+    assert result["fields"] == ["Товар", "Кол"]
+    (lost,) = result["only_source"]["items"]
+    assert lost["row"] == {"Товар": "б", "Кол": "2"}
+    report = json.loads(Path(result["report_path"]).read_text(encoding="utf-8"))
+    assert report["only_source"] == [lost] and report["ambiguous"] == report["no_rows"] == []
+    assert "ИЗ Документ.Заказ.Товары КАК Т" in source.codes[0]
+
+
+def test_table_reordered_rows_match_and_key_is_shown(service, tmp_path):
+    given = _order(service, tmp_path)
+    rows = _line("а", 1), _line("б", 2), _line("б", 2)
+    connect(service, _lines(*rows), _lines(*rows[::-1]))
+    for row_key in (None, ["Товар"]):
+        result = service.live_data_compare(
+            "bp.dev", "do.dev", **given, table="Запасы", row_key=row_key
+        )
+        assert result["verdict"] == "match" and result["row_key"] == (row_key or [])
+
+
+def test_table_handler_of_group_is_never_match(service, tmp_path):
+    given = _order(service, tmp_path, table_extra=tag("ПередВыгрузкой", "А = 1;"))
+    side = _lines(_line("а", 1))
+    connect(service, side, side)
+    result = service.live_data_compare("bp.dev", "do.dev", **given, table="Запасы")
+    assert result["verdict"] == "uncertain" and "ПередВыгрузкой" in result["reasons"][0]
+    assert result["counts"]["cancelled"] == 1
+
+
+def test_table_candidates_are_limited_in_answer_only(service, tmp_path):
+    given = _order(service, tmp_path)
+    connect(
+        service,
+        _lines(*(_line("а", n) for n in range(30))),
+        _lines(*(_line("а", n) for n in range(100, 130))),
+    )
+    result = service.live_data_compare("bp.dev", "do.dev", **given, table="Запасы")
+    (item,) = result["ambiguous"]["items"]
+    assert item["source"]["total"] == 30 and len(item["source"]["items"]) == 10
+    report = json.loads(Path(result["report_path"]).read_text(encoding="utf-8"))
+    assert len(report["ambiguous"][0]["source"]) == 30
+
+
+def test_row_key_with_own_queries(service):
+    """Строки можно сверить и без правил: вторая колонка ключа называет строку."""
+    source = Database(["s1", "sа"], ["s1", "sб"])
+    connect(service, source, Database(["s1", "sб"], ["s1", "sа"]))
+    result = service.live_data_compare("bp.dev", "do.dev", QUERY, QUERY, ["К"], row_key=[])
+    assert result["verdict"] == "match" and "table" not in result
+    plain = service.live_data_compare("bp.dev", "do.dev", QUERY, QUERY, ["К"])
+    assert plain["verdict"] == "differences" and plain["duplicates"]["total"] == 1
+    assert not {"row_key", "ambiguous", "no_rows", "proved"} & set(plain)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "text"),
+    [
+        ({"table": "Запасы"}, "table"),
+        ({"table": "Запасы", "source_query": QUERY, "target_query": QUERY}, "table"),
+        ({"source_query": QUERY, "target_query": QUERY, "key": ["К"], "row_key": ["к"]}, "уже"),
+        ({"source_query": QUERY, "target_query": QUERY, "key": ["К"], "row_key": [""]}, "row_key"),
+    ],
+)
+def test_table_bad_arguments_before_network(service, arguments, text):
+    side = Database()
+    connect(service, side, side)
+    with pytest.raises(ValueError, match=text):
+        service.live_data_compare("bp.dev", "do.dev", **arguments)
+    assert not side.codes
+
+
+def test_table_refusals_before_network(service, tmp_path):
+    given = _order(service, tmp_path)
+    side = Database()
+    connect(service, side, side)
+    for more, text in (
+        ({"table": "Нет"}, "нет группы"),
+        ({"table": " "}, "table"),
+        ({"row_key": ["Товар"]}, "только с table"),
+        ({"table": "Запасы", "row_key": ["Цена"]}, "нет в группе"),
+        ({"table": "Запасы", "source_query": QUERY}, "либо"),
+    ):
+        with pytest.raises(ValueError, match=text):
+            service.live_data_compare("bp.dev", "do.dev", **given, **more)
+    assert not side.codes
+
+
+_CURRENCY = pks("Валюта", "Деньга", type=MONEY[0], code="Валюты")
+
+
+def _money(service, tmp_path, left, right, mapping=None, **rule):
+    given = _order(service, tmp_path, _CURRENCY, **rule)
+    service_columns = tuple(f"КД_Поиск_{n}" for n in range(1, len(left) + 1))
+    sides = [
+        _lines(
+            _line("а", 1, [1, ref], *codes),
+            more=("Деньга", *service_columns),
+            mapping=mapping,
+        )
+        for ref, codes in ((ONE, left), (TWO, right))
+    ]
+    for side, name in zip(sides, ("Справочник.Валюты", "Справочник.Деньги"), strict=True):
+        side.types.append(name)
+    connect(service, *sides)
+    answer = service.live_data_compare(
+        "bp.dev", "do.dev", **given, table="Запасы", row_key=["Товар"]
+    )
+    return answer, sides
+
+
+def test_linked_object_equal_by_code(service, tmp_path):
+    """«RUB» и «руб.» с кодом 643 — одна валюта: правило ищет по коду."""
+    result, sides = _money(service, tmp_path, ["s643"], ["s643"], money=[search("Код")])
+    assert result["verdict"] == "match"
+    assert "КД_Поиск" not in json.dumps({**result, "queries": ""}, ensure_ascii=False)
+    (proof,) = result["proved"]["items"]
+    assert proof["by"] == "search" and result["counts"]["proved_by_search"] == 1
+    assert len(sides[1].codes) == 1
+
+
+def test_linked_object_with_other_code_is_different(service, tmp_path):
+    result, _ = _money(service, tmp_path, ["s643"], ["s810"], money=[search("Код")])
+    found = result["rows"]["items"][0]["fields"]["Деньга"]
+    assert result["verdict"] == "differences" and found["reason"] == "other_object"
+    assert found["search"] == {"source": {"Код": "643"}, "target": {"Код": "810"}}
+
+
+def test_linked_object_by_manual_mapping(service, tmp_path):
+    pairs = [[ONE, TWO, "Обмен/01", *MONEY]]
+    answer = {"register": True, "nodes": ["Обмен/01"], "pairs": pairs, "found": []}
+    result, sides = _money(service, tmp_path, [], [], answer, extra=SYNC)
+    assert result["verdict"] == "match" and result["proved"]["items"][0]["by"] == "mapping"
+    assert len(sides[0].codes) == 2 and len(sides[1].codes) == 2
+    assert '("Обмен"), ("01")' in sides[1].codes[1]

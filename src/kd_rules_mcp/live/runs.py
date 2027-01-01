@@ -45,6 +45,7 @@ class LiveRun:
         self.host = host
         self.stages: list[dict[str, Any]] = []
         self.failed = False
+        self.error: Exception | None = None
         self.flush()
 
     def flush(self) -> None:
@@ -67,7 +68,7 @@ class LiveRun:
                 row["data"] = result
             return result
         except Exception as error:
-            self.failed = True
+            self.failed, self.error = True, error
             row.update(status="ОШИБКА", message=short_error(str(error)))
             if isinstance(error, LiveError):
                 row.update(code=error.code, **error.details)
@@ -96,6 +97,9 @@ class LiveRun:
 def validate_chunk_size(size: int) -> None:
     if isinstance(size, bool) or not 4 <= size <= 96000 or size % 4:
         raise ValueError("размер части: 4..96000 символов base64, кратно четырём")
+
+
+CLEANUP_STAGE = "УДАЛЕНИЕ ФАЙЛА"
 
 
 @contextmanager
@@ -137,7 +141,7 @@ def uploaded(
             if run is not None:
                 run.stages.append(
                     {
-                        "stage": "УДАЛЕНИЕ ФАЙЛА",
+                        "stage": CLEANUP_STAGE,
                         "status": "ОШИБКА",
                         "message": message,
                         "duration_ms": 0,

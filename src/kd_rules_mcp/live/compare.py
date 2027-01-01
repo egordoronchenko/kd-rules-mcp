@@ -8,9 +8,12 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from kd_rules_mcp.errors import LiveParseError, LiveStageError
+
+if TYPE_CHECKING:
+    from kd_rules_mcp.live.related import Links
 
 _KINDS = {
     "s": "string",
@@ -59,6 +62,8 @@ class Cell:
     value: Any = None
     type: str = ""
     name: str | None = None
+    padded: bool = field(default=False, compare=False)
+    """У строки в базе есть пробелы в конце: сверка их не различает, а поиск обмена — может."""
 
     @property
     def empty(self) -> bool:
@@ -114,7 +119,9 @@ def _cell(raw: object, types: list[str], refs: dict[str, dict[str, str]]) -> Cel
             except InvalidOperation:
                 raise _bad("rows") from None
         # Код фиксированной длины дополнен пробелами: хвост в сравнении не участвует.
-        return Cell(kind, text.rstrip(" ") if kind == "string" else text)
+        if kind == "string":
+            return Cell(kind, text.rstrip(" "), padded=text.endswith(" "))
+        return Cell(kind, text)
     if (
         isinstance(raw, list)
         and len(raw) == 2
@@ -264,6 +271,35 @@ def compare_cells(
     return "different", "value"
 
 
+def compare_linked(
+    name: str,
+    source: Cell,
+    target: Cell,
+    enums: EnumRules | None,
+    links: "Links | None",
+    *,
+    trial: bool = False,
+) -> dict[str, Any] | None:
+    """Исход ячейки с учётом правила связанного объекта: `None` — равны, иначе строка ответа.
+
+    `trial` — проба возможной пары: в доказанные равенства она не идёт.
+    """
+    linked = links.outcome(name, source, target) if links is not None else None
+    if linked is not None and links is not None:
+        if linked.status == "equal":
+            if not trial:
+                links.remember(name, source, target, linked.by)
+            return None
+        outcome, search = (linked.status, linked.reason), linked.search
+    else:
+        outcome, search = compare_cells(source, target, enums), None
+    if outcome is None:
+        return None
+    status, reason = outcome
+    found = {"status": status, "reason": reason, "source": source.view(), "target": target.view()}
+    return found | ({"search": search} if search else {})
+
+
 def _column_index(side: Side, title: str) -> dict[str, int]:
     index = {name.casefold(): position for position, name in enumerate(side.columns)}
     if len(index) != len(side.columns):
@@ -304,6 +340,7 @@ def _keyed(
     positions: list[int],
     names: list[str],
     enums: Mapping[str, EnumRules],
+    links: "Links | None",
     *,
     translate: bool,
 ) -> tuple[dict[Key, list[tuple[Cell, ...]]], int]:
@@ -316,7 +353,8 @@ def _keyed(
             empty += 1
             continue
         key = tuple(
-            _key_part(cell, enums.get(name.casefold()) if translate else None, translate)
+            _linked_part(name, cell, links, translate)
+            or _key_part(cell, enums.get(name.casefold()) if translate else None, translate)
             for cell, name in zip(cells, names, strict=True)
         )
         if all(kind == "empty" for kind, _ in key):  # ПКЗ переводит значение в пустое
@@ -330,6 +368,41 @@ def _translated_name(cell: Cell, rules: EnumRules | None) -> str:
     """Имя для ключа: перевод своего правила, иначе своё имя. Ошибки нет."""
     translated = _translation(cell, rules)[0] if rules is not None else None
     return str(cell.value) if translated is None else translated
+
+
+def _linked_part(
+    name: str, cell: Cell, links: "Links | None", translate: bool
+) -> tuple[str, Any] | None:
+    """Имя объекта для ключа: доказанно одна запись не разводит строки по разным группам."""
+    if links is None or cell.kind != "ref" or cell.empty or name.casefold() not in links.columns:
+        return None
+    return "ref", links.tokens(name)[0 if translate else 1][cell.value]
+
+
+def _ordered(
+    found: Counter[tuple[str, str]], names: list[str]
+) -> list[tuple[tuple[str, str], int]]:
+    """Колонки — как в ключе, причины — по имени: порядок строк в базе на ответ не влияет."""
+    return sorted(found.items(), key=lambda item: (names.index(item[0][0]), item[0][1]))
+
+
+def _link_doubts(
+    side: Side, positions: list[int], names: list[str], links: "Links | None"
+) -> list[str]:
+    """Ссылки ключа без пары, про которые не доказано, что это другой объект."""
+    found: Counter[tuple[str, str]] = Counter()
+    for name, position in zip(names, positions, strict=True):
+        if links is None or name.casefold() not in links.columns:
+            continue
+        for cell, count in Counter(row[position] for row in side.rows).items():
+            reason = links.doubt(name, cell)
+            if reason:
+                found[name, reason] += count
+    return [
+        f"ключ «{name}»: не доказано, что связанный объект другой ({reason}), строк источника: "
+        f"{count}"
+        for (name, reason), count in _ordered(found, names)
+    ]
 
 
 def _key_doubts(
@@ -351,7 +424,7 @@ def _key_doubts(
         f"ключ «{name}»: значение перечисления "
         + ("может заменить обработчик" if reason == "rule_handler" else "не переводится")
         + f" ({reason}), строк источника: {count}"
-        for (name, reason), count in found.items()
+        for (name, reason), count in _ordered(found, names)
     ]
 
 
@@ -379,6 +452,20 @@ def _check_key_kinds(source: Side, target: Side, key: list[str], places: list[li
             )
 
 
+def _unread(source: Side, target: Side, key: list[str], chosen: list[str]) -> "Comparison | None":
+    """Итог, когда сверять нечего: строк больше предела или нет ни одной."""
+    large = [
+        f"{title}: {side.count} строк, больше предела; сузьте отбор или увеличьте max_rows"
+        for title, side in (("источник", source), ("приёмник", target))
+        if not side.complete
+    ]
+    if large:
+        return Comparison("incomplete", large, key, chosen)
+    if not source.rows and not target.rows:
+        return Comparison("empty", ["обе выборки пусты: сверять нечего"], key, chosen)
+    return None
+
+
 @dataclass(slots=True)
 class Comparison:
     """Полный результат; сокращает его для ответа сервис."""
@@ -394,6 +481,10 @@ class Comparison:
     only_target: list[dict[str, Any]] = field(default_factory=list)
     duplicates: list[dict[str, Any]] = field(default_factory=list)
     rows: list[dict[str, Any]] = field(default_factory=list)
+    # Только при сверке строк внутри объекта (`compare_rows`).
+    row_key: list[str] | None = None
+    ambiguous: list[dict[str, Any]] = field(default_factory=list)
+    no_rows: list[dict[str, Any]] = field(default_factory=list)
 
 
 def compare_sides(
@@ -403,26 +494,28 @@ def compare_sides(
     fields: list[str] | None = None,
     enums: Mapping[str, EnumRules] | None = None,
     doubts: Iterable[str] = (),
+    links: "Links | None" = None,
 ) -> Comparison:
-    """`doubts` — причины, по которым совпадение нельзя считать доказанным (часть выборки)."""
+    """`doubts` — причины, по которым совпадение нельзя считать доказанным (часть выборки).
+
+    `links` — ответы о связанных объектах; его выборки — эти же, без служебных колонок.
+    """
     enums = enums or {}
     left, right = _column_index(source, "источника"), _column_index(target, "приёмника")
     chosen = _choose(left, right, key, fields, source.columns)
-    large = [
-        f"{title}: {side.count} строк, больше предела; сузьте отбор или увеличьте max_rows"
-        for title, side in (("источник", source), ("приёмник", target))
-        if not side.complete
-    ]
-    if large:
-        return Comparison("incomplete", large, key, chosen)
-    if not source.rows and not target.rows:
-        return Comparison("empty", ["обе выборки пусты: сверять нечего"], key, chosen)
+    unread = _unread(source, target, key, chosen)
+    if unread is not None:
+        return unread
     places = [[index[name.casefold()] for name in key] for index in (left, right)]
     _check_key_kinds(source, target, key, places)
     # Имя перечисления источника в ключе переводится правилом колонки, у приёмника — уже своё.
-    source_rows, source_empty = _keyed(source, places[0], key, enums, translate=True)
-    target_rows, target_empty = _keyed(target, places[1], key, enums, translate=False)
-    reasons = [*doubts, *_key_doubts(source, places[0], key, enums)]
+    source_rows, source_empty = _keyed(source, places[0], key, enums, links, translate=True)
+    target_rows, target_empty = _keyed(target, places[1], key, enums, links, translate=False)
+    reasons = [
+        *doubts,
+        *_key_doubts(source, places[0], key, enums),
+        *_link_doubts(source, places[0], key, links),
+    ]
     result = Comparison("match", reasons, key, chosen)
 
     def key_view(row: tuple[Cell, ...], positions: list[int]) -> dict[str, Any]:
@@ -456,18 +549,13 @@ def compare_sides(
             b = pair[1][0][right[name.casefold()]]
             if a.type and b.type and a.type != b.type:
                 types.setdefault(name, set()).add(f"{a.type} → {b.type}")
-            outcome = compare_cells(a, b, enums.get(name.casefold()))
+            outcome = compare_linked(name, a, b, enums.get(name.casefold()), links)
             if outcome is None:
                 continue
-            status, reason = outcome
-            totals[status] += 1
-            result.by_field.setdefault(name, {"different": 0, "uncertain": 0})[status] += 1
-            found[name] = {
-                "status": status,
-                "reason": reason,
-                "source": a.view(),
-                "target": b.view(),
-            }
+            totals[outcome["status"]] += 1
+            shares = result.by_field.setdefault(name, {"different": 0, "uncertain": 0})
+            shares[outcome["status"]] += 1
+            found[name] = outcome
         if found:
             result.rows.append({"key": key_view(pair[0][0], places[0]), "fields": found})
         else:

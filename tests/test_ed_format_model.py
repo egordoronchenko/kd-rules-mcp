@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import zlib
 from dataclasses import replace
 
 import pytest
@@ -19,9 +20,11 @@ from kd_rules_mcp.ed.writer_model import (
     model_addresses,
 )
 from tests.data.ed.format_extension.model import OBJECT, URI, package_c
+from tests.test_ed_format_package_kit import stable_hashes, unpacked_model
 from tests.test_ed_format_package_kit import (
     test_without_format_package_baseline_after_install_instruction_fix as check_kit_baseline,
 )
+from tests.test_ed_writer_delivery import build_kit
 
 
 def entity(package=None):
@@ -60,11 +63,11 @@ def operation(kind, action, **kwargs):
 
 
 def test_head_empty_snapshot_revision_canonical_and_every_kit_file():
-    # Значения получены на HEAD до изменения модели 28.10.2026.
+    # Значения получены на HEAD до изменения модели 28.10.2026; хеш снимка — без сжатия.
     model = new_manager(project_id="format-baseline", manager_name="Baseline")
     assert (
-        hashlib.sha256(dump_model(model)).hexdigest()
-        == "25b6560a43640f5130478ee9b6462c8f8d6cec8731086f25837210efa2ea8c0c"
+        hashlib.sha256(unpacked_model(dump_model(model))).hexdigest()
+        == "248980cc752293c6d7729ad27a00e97e138954e6d568f3d460e059b2e61358eb"
     )
     assert model.revision == "c57c3b177537a3adf4aa9270fad01669647f7c03995af8ff2db786d378f1b735"
     assert (
@@ -73,6 +76,22 @@ def test_head_empty_snapshot_revision_canonical_and_every_kit_file():
     )
     assert dump_model(load_model(dump_model(model))) == dump_model(model)
     check_kit_baseline()
+
+
+def test_kit_baselines_do_not_depend_on_zlib_build(monkeypatch):
+    """zlib-ng сжимает те же данные в другие байты: эталоны и чтение от этого не меняются."""
+    files = build_kit().files
+    expected = stable_hashes(files)
+
+    def stored(data, level=-1):
+        packer = zlib.compressobj(0)
+        return packer.compress(data) + packer.flush()
+
+    monkeypatch.setattr(zlib, "compress", stored)
+    other = build_kit().files
+    assert other["manager.ed.json"] != files["manager.ed.json"]
+    assert stable_hashes(other) == expected
+    assert load_model(other["manager.ed.json"]) == load_model(files["manager.ed.json"])
 
 
 def test_snapshot_with_package_and_derived_addresses():

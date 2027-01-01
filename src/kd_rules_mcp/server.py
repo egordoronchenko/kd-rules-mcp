@@ -78,6 +78,7 @@ from kd_rules_mcp.errors import (
     RuleNotFoundError,
     RulesFormatError,
     RulesSaveErrorsError,
+    ScenarioFormatError,
     StructureFormatError,
     StructureNotFoundError,
     UnknownFieldError,
@@ -134,6 +135,7 @@ ERROR_CODES: tuple[tuple[type[Exception], str], ...] = (
     (RuleEditError, "edit_rejected"),
     (RulesFormatError, "rules_format"),
     (MessageFormatError, "message_format"),
+    (ScenarioFormatError, "scenario_format"),
     (StructureFormatError, "structure_format"),
     (ProjectConfigError, "project_config"),
     (ReferenceUnavailableError, "reference_unavailable"),
@@ -255,6 +257,8 @@ TOOL_EFFECTS: dict[str, tuple[str, str]] = {
     "live_rules_install": ("sandbox", _APPLY),
     "live_nodes_setup": ("sandbox", _APPLY),
     "live_exchange_run": ("sandbox", _APPLY),
+    "live_scenario_save": ("project", "scenario file in workspace or rules_dir; no base access"),
+    "live_scenario_run": ("sandbox", _APPLY),
     "ed_open": ("read", "snapshot in memory"),
     "ed_overview": ("read", ""),
     "ed_list": ("read", ""),
@@ -303,6 +307,8 @@ DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
         "live_rules_install",
         "live_nodes_setup",
         "live_exchange_run",
+        "live_scenario_save",
+        "live_scenario_run",
     }
 )
 # Эффекты, которых нет у сервера в режиме поддержки (`KD2_READ_ONLY`): запись в папки проектов
@@ -319,7 +325,8 @@ def tool_annotations(name: str) -> ToolAnnotations:
     return ToolAnnotations(
         read_only_hint=read_only,
         destructive_hint=None if read_only else name in DESTRUCTIVE_TOOLS,
-        open_world_hint=name.startswith(_OPEN_WORLD_PREFIX),
+        # `live_scenario_save` пишет файл и в базы не ходит.
+        open_world_hint=name.startswith(_OPEN_WORLD_PREFIX) and effect != "project",
     )
 
 
@@ -411,7 +418,14 @@ def error_payload(error: Exception, service: Kd2Service | None = None) -> dict[s
     if isinstance(error, EdAuthoringPreconditionError):
         payload.update(error.details)
     if isinstance(
-        error, (FileChangedError, RulesSaveErrorsError, CountMismatchError, PreviewRequiredError)
+        error,
+        (
+            FileChangedError,
+            RulesSaveErrorsError,
+            CountMismatchError,
+            PreviewRequiredError,
+            ScenarioFormatError,
+        ),
     ):
         payload.update(error.details)
     if isinstance(error, (EdSchemaNotFoundError, StructureNotFoundError)):
@@ -580,10 +594,14 @@ def create_server(service: Kd2Service) -> MCPServer:
         target_where: Annotated[str | None, Field(description="Condition on Т")] = None,
         max_rows: Annotated[int, Field(description="Per side, up to 20000")] = 5000,
         limit: Annotated[int, Field(description="Rows shown per section 1..200")] = 20,
+        table: Annotated[str | None, Field(description="Target tabular section of pko")] = None,
+        row_key: Annotated[
+            list[str] | None, Field(description="Columns naming a row; []: whole rows")
+        ] = None,
     ) -> dict[str, Any]:
         """Compare data of two sandboxes by key after an exchange: missing, extra, duplicate,
-        different. Queries, or rules_id+pko for header properties. Only verdict=match means
-        proven equality. Full report: report_path."""
+        different. Queries, or rules_id+pko for header properties, +table for rows. Only
+        verdict=match means proven equality. Full report: report_path."""
         return await call(
             service.live_data_compare,
             source,
@@ -599,6 +617,8 @@ def create_server(service: Kd2Service) -> MCPServer:
             target_where,
             max_rows,
             limit,
+            table,
+            row_key,
         )
 
     @server.tool()
@@ -757,6 +777,30 @@ def create_server(service: Kd2Service) -> MCPServer:
             expected_preview_hash,
             accept_version_mismatch,
         )
+
+    @server.tool()
+    async def live_scenario_save(
+        path: Annotated[str, Field(description="*.scenario.json")],
+        scenario: Annotated[
+            dict[str, Any] | None, Field(description="null: content on disk")
+        ] = None,
+        approve: Annotated[bool, Field(description="Only after human approval")] = False,
+        expected_sha256: Annotated[str | None, Field(description="To replace a file")] = None,
+    ) -> dict[str, Any]:
+        """Validate and save a repeatable KD 2 exchange check (test record, steps, expectations).
+        Format: docs/tools.md. Fictional data only."""
+        return await call(service.live_scenario_save, path, scenario, approve, expected_sha256)
+
+    @server.tool()
+    async def live_scenario_run(
+        path: Annotated[str, Field(description="*.scenario.json")],
+        mode: Annotated[str, Field(description="preview/apply; human consent first")] = "preview",
+        expected_preview_hash: Annotated[str | None, Field(description="From preview")] = None,
+    ) -> dict[str, Any]:
+        """Run a saved exchange check in two sandboxes: writes its test record, exchanges, checks.
+        verdict: passed, expectation_failed, exchange_failed, stand_failed, unchecked. Read finish:
+        what is left in both bases."""
+        return await call(service.live_scenario_run, path, mode, expected_preview_hash)
 
     # --- Структуры ---------------------------------------------------------------------------
 

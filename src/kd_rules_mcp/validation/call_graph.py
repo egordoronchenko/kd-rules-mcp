@@ -676,6 +676,11 @@ def _algorithms(rules: ExchangeRules) -> dict[str, str]:
     return found
 
 
+def handler_code(text: str, rules: ExchangeRules) -> str:
+    """Тело обработчика вместе с телами вызванных алгоритмов, без комментариев."""
+    return strip_comments(_expand(text, _algorithms(rules)).code)
+
+
 def _event(rules: ExchangeRules, name: str) -> str:
     value = rules.root.get(name)
     return value if isinstance(value, str) else ""

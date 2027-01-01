@@ -1,6 +1,7 @@
 """Живые проверки КД 2: чтение, предпросмотр и применение в песочницах."""
 
 import base64
+import dataclasses
 import hashlib
 import io
 import json
@@ -113,6 +114,31 @@ def _base_identity(expected: str, actual: dict[str, str]) -> dict:
         "status": status,
         "message": f"Настройка: {configured}; база: {actual}. {verdict}",
     }
+
+
+def _node_ready(states: list[dict], index: int) -> bool:
+    """Обмен в базе включён, а узел другой базы в ней есть и настроен."""
+    own = next(n for n in states[index]["nodes"] if n["this"])
+    peer = next(n for n in states[1 - index]["nodes"] if n["this"])
+    return (
+        states[index]["enabled"]
+        and bool(own["code"])
+        and own["code"] != peer["code"]
+        and any(
+            n["code"] == peer["code"] and not n["this"] and n["ready"]
+            for n in states[index]["nodes"]
+        )
+    )
+
+
+@dataclasses.dataclass
+class ExchangeOutcome:
+    """Что успел сделать один обмен: до какой фазы дошёл и что лежит в сообщении."""
+
+    phase: str = "registration"
+    message_path: str | None = None
+    message_view: dict[str, Any] = dataclasses.field(default_factory=dict)
+    report: dict[str, Any] | None = None
 
 
 class LiveMixin(ServiceBase):
@@ -1027,6 +1053,58 @@ class LiveMixin(ServiceBase):
                 run.stage(label, setup)
             return run.result(changed=any(any(a) for a in actions))
 
+    def _live_exchange(
+        self,
+        run: LiveRun,
+        bases: tuple[LiveAccess, LiveAccess],
+        plan: str,
+        codes: tuple[str, str],
+        object: str,
+        ref: str,
+        *,
+        file: str = "message.xml",
+        label: str = "",
+        outcome: bool = False,
+    ) -> ExchangeOutcome:
+        """Один обмен объекта: регистрация, выгрузка, загрузка. Ошибку хранит `run`.
+
+        `outcome` добавляет в ответ загрузки имя её результата из состояния обмена.
+        """
+        sa, ta = bases
+        result = ExchangeOutcome()
+        run.stage(
+            f"РЕГИСТРАЦИЯ{label}",
+            lambda: execute(sa, exchange.register_object(plan, codes[1], object, ref)),
+        )
+
+        def export():
+            result.phase = "export"
+            encoded = execute(sa, exchange.export_registered(plan, codes[1]))
+            data = base64.b64decode(_required(encoded, "message", str), validate=True)
+            path = run.path / file
+            path.write_bytes(data)
+            result.message_path = self._host(path)
+            return data
+
+        message = run.stage(f"ВЫГРУЗКА{label}", export)
+        # Не стадия: «объекта нет» бывает и правильным ответом отбора, итог прогона не меняется.
+        result.message_view = run_message_view(message, object, ref)
+
+        def load():
+            result.phase = "upload"
+            with uploaded(ta, message, run, self.live_chunk_size, extension="xml") as path:
+                result.phase = "import"
+                report = execute(ta, exchange.import_file(plan, codes[0], path, outcome=outcome))
+                result.report = report
+                if report.get("error"):
+                    report["error"] = short_error(_required(report, "error", str))
+                    raise LiveStageError(report["error"], {"data": report})
+                result.phase = "done"
+                return report
+
+        run.stage(f"ЗАГРУЗКА{label}", load, include_data=True)
+        return result
+
     def live_exchange_run(
         self,
         source: str,
@@ -1108,23 +1186,12 @@ class LiveMixin(ServiceBase):
             if preview is not None:
                 return preview
             run = self._live_run("live_exchange_run")
-            codes: list[str] = []
+            codes = [next(n["code"] for n in s["nodes"] if n["this"]) for s in states]
             for label, index in (("УЗЕЛ ИСТОЧНИКА", 0), ("УЗЕЛ ПРИЕМНИКА", 1)):
 
                 def node(i=index):
-                    own = next(n for n in states[i]["nodes"] if n["this"])
-                    peer = next(n for n in states[1 - i]["nodes"] if n["this"])
-                    if (
-                        not states[i]["enabled"]
-                        or not own["code"]
-                        or own["code"] == peer["code"]
-                        or not any(
-                            n["code"] == peer["code"] and not n["this"] and n["ready"]
-                            for n in states[i]["nodes"]
-                        )
-                    ):
+                    if not _node_ready(states, i):
                         raise LiveStageError("нет согласованных узлов: выполните live_nodes_setup")
-                    codes.append(own["code"])
 
                 run.stage(label, node)
 
@@ -1158,34 +1225,7 @@ class LiveMixin(ServiceBase):
                         )
 
                     run.stage(label, install, include_data=True)
-            run.stage(
-                "РЕГИСТРАЦИЯ",
-                lambda: execute(sa, exchange.register_object(plan, codes[1], object, ref)),
-            )
-            message_file: str | None = None
-
-            def export():
-                nonlocal message_file
-                encoded = execute(sa, exchange.export_registered(plan, codes[1]))
-                data = base64.b64decode(_required(encoded, "message", str), validate=True)
-                path = run.path / "message.xml"
-                path.write_bytes(data)
-                message_file = self._host(path)
-                return data
-
-            message = run.stage("ВЫГРУЗКА", export)
-            # Не стадия: «объекта нет» бывает и правильным ответом отбора, итог прогона не меняется.
-            sent = run_message_view(message, object, ref)
-
-            def load():
-                with uploaded(ta, message, run, self.live_chunk_size, extension="xml") as path:
-                    report = execute(ta, exchange.import_file(plan, codes[0], path))
-                    if report.get("error"):
-                        report["error"] = short_error(_required(report, "error", str))
-                        raise LiveStageError(report["error"], {"data": report})
-                    return report
-
-            run.stage("ЗАГРУЗКА", load, include_data=True)
+            exchanged = self._live_exchange(run, (sa, ta), plan, (codes[0], codes[1]), object, ref)
             found = None
             if query is not None:
 
@@ -1201,7 +1241,9 @@ class LiveMixin(ServiceBase):
                     return report
 
                 found = run.stage("ЗАПРОС", check)
-            return run.result(message_path=message_file, query=found, **sent)
+            return run.result(
+                message_path=exchanged.message_path, query=found, **exchanged.message_view
+            )
 
     def live_registration_check(
         self,

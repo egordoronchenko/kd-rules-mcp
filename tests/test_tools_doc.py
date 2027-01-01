@@ -132,7 +132,9 @@ def test_tool_schema_context_budget(tmp_path: Path) -> None:
     # workspace_list — около 560 знаков, expected_sha256 и file_changed у rules_save — около 190.
     # rules_trace property — 147 знаков схемы и короткой фразы описания.
     # message_read — один инструмент, 872 знака схемы и описания.
-    assert len(serialized) <= 68_971, f"Схемы: {len(serialized)} знаков"
+    # live_scenario_save и live_scenario_run — 1235 знаков: формат файла — в docs/tools.md.
+    # table и row_key у live_data_compare — 283 знака (сверка строк табличной части).
+    assert len(serialized) <= 70_486, f"Схемы: {len(serialized)} знаков"
     descriptions = sum(len(tool.description or "") for tool in tools)
     assert descriptions >= 6_000, f"Описания инструментов: {descriptions} знаков"
     for tool in tools:

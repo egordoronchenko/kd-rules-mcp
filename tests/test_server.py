@@ -173,6 +173,8 @@ EXPECTED_TOOLS = {
     "live_rules_install",
     "live_nodes_setup",
     "live_exchange_run",
+    "live_scenario_save",
+    "live_scenario_run",
     "ed_authoring_candidates",
     "ed_authoring_build",
     "ed_create",
@@ -514,7 +516,8 @@ async def test_tool_annotations_from_effects(service: Kd2Service) -> None:
         assert hints is not None, name
         effect, _ = TOOL_EFFECTS[name]
         assert hints.read_only_hint is (effect == "read"), name
-        assert hints.open_world_hint is name.startswith("live_"), name
+        online = name.startswith("live_") and name != "live_scenario_save"
+        assert hints.open_world_hint is online, name
         if effect == "read":
             assert hints.destructive_hint is None, name
         else:

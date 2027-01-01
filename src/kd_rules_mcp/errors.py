@@ -72,6 +72,16 @@ class LiveStageError(LiveError):
     code = "live_stage"
 
 
+class ScenarioFormatError(Kd2Error):
+    """Live scenario file is invalid; path names the place inside the file."""
+
+    code = "scenario_format"
+
+    def __init__(self, path: str, reason: str) -> None:
+        super().__init__(f"сценарий: {path}: {reason}" if path else f"сценарий: {reason}")
+        self.details: dict[str, Any] = {"path": path, "reason": reason}
+
+
 class EdAuthoringPreconditionError(Kd2Error):
     """Authoring preconditions failed; see failures and summary."""
 

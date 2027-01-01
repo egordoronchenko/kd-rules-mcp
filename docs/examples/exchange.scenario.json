@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "title": "Имя вида документа обновляется, дубля нет",
+  "plan": "ОбменПример",
+  "source": "trade.trade_dev",
+  "target": "accounting.accounting_dev",
+  "record": {
+    "object": "Справочник.ВидыДокументов",
+    "mode": "reuse",
+    "ref": "a9e10001-0000-4000-8000-000000000003",
+    "marker": {
+      "attribute": "Наименование",
+      "prefix": "ТЕСТ"
+    },
+    "values": {
+      "Наименование": "ТЕСТ Договор"
+    }
+  },
+  "target_record": {
+    "object": "Справочник.ВидыДокументовУчета",
+    "marker_attribute": "Наименование",
+    "find": {
+      "Наименование": "Наименование"
+    }
+  },
+  "rules": {
+    "path": "ExchangeRules.xml",
+    "pko": "ВидыДокументов"
+  },
+  "steps": [
+    {
+      "exchange": {
+        "message": "whole"
+      }
+    },
+    {
+      "expect": {
+        "rows": 1,
+        "values": {
+          "Наименование": "ТЕСТ Договор"
+        }
+      }
+    },
+    {
+      "write": {
+        "Наименование": "ТЕСТ Договор, правка"
+      }
+    },
+    {
+      "exchange": {}
+    },
+    {
+      "expect": {
+        "rows": 1,
+        "same_object": true,
+        "values": {
+          "Наименование": "ТЕСТ Договор, правка"
+        },
+        "compare": {}
+      }
+    },
+    {
+      "exchange": {}
+    },
+    {
+      "expect": {
+        "rows": 1,
+        "same_object": true
+      }
+    }
+  ],
+  "finish": "restore",
+  "approval": {
+    "date": "2027-01-01",
+    "content_sha256": "6ec7b15f596c5392ff2781230bc2e530cb5b7ca1e14ecda2facfc946c59f29d5"
+  }
+}

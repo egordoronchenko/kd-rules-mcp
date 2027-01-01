@@ -24,6 +24,7 @@ import build_packs
 from mcp import Client
 
 from kd_rules_mcp.console import utf8_stdout
+from kd_rules_mcp.errors import ScenarioFormatError
 from kd_rules_mcp.server import (
     EFFECTS,
     ERROR_CODES,
@@ -105,6 +106,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "live_rules_install",
         "live_nodes_setup",
         "live_exchange_run",
+        "live_scenario_save",
+        "live_scenario_run",
     ),
     "EnterpriseData reader": (
         "ed_open",
@@ -134,6 +137,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
 
 # Что значат дополнительные поля JSON ошибки (`error_payload` в server.py).
 EXTRA_FIELDS = {
+    "path": "place inside the scenario file, empty for the whole file",
+    "reason": "what is wrong there",
     "matched": "rules selected by keys or filter",
     "preview_hash": "hash of the current batch; pass it as expected_preview_hash",
     "structures": "loaded configuration structures",
@@ -218,7 +223,8 @@ def _group_effects(names: tuple[str, ...]) -> str:
 def _error_rows(service: Kd2Service) -> list[str]:
     lines = ["| Code | Class | When | Extra fields |", "|---|---|---|---|"]
     for kind, code in ERROR_CODES:
-        extra = sorted(set(error_payload(kind("…"), service)) - {"code", "message"})
+        sample = kind("…", "…") if kind is ScenarioFormatError else kind("…")
+        extra = sorted(set(error_payload(sample, service)) - {"code", "message"})
         fields = ", ".join(f"`{name}` — {EXTRA_FIELDS.get(name, '')}" for name in extra) or "—"
         doc = WHEN.get(code) or (kind.__doc__ or "").strip().splitlines()[0]
         lines.append(f"| `{code}` | `{kind.__name__}` | {_cell(doc)} | {fields} |")

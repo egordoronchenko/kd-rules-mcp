@@ -1,28 +1,28 @@
 """Запросы сверки по ПКО правил КД 2: реквизиты шапки, ключ, перевод перечислений (Р6, Р9)."""
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from kd_rules_mcp.authoring.edits import find_rule
-from kd_rules_mcp.kd2.lookup import RulesIndex, index_rules, rule_for
+from kd_rules_mcp.kd2.lookup import index_rules
 from kd_rules_mcp.kd2.model import ExchangeRules, Node
-from kd_rules_mcp.live.codegen.compare import REFERENCE_KINDS
-from kd_rules_mcp.live.codegen.registration import _IDENT
-from kd_rules_mcp.live.compare import EnumRule, EnumRules
-from kd_rules_mcp.validation.address import side_name
-from kd_rules_mcp.validation.call_graph import PKO_HANDLERS, PKS_HANDLERS
-from kd_rules_mcp.validation.pks_export import NESTED_GROUP, export_kind, nested_groups
-from kd_rules_mcp.validation.search import _is_search
-from kd_rules_mcp.validation.structure import SOURCE, TARGET, is_plain_group
+from kd_rules_mcp.live.compare import EnumRules
+from kd_rules_mcp.live.link_rules import HiddenColumn, LinkBuilder
+from kd_rules_mcp.live.related import ColumnLink
+from kd_rules_mcp.live.rule_columns import (
+    Property,
+    column_enums,
+    enabled,
+    implicit_enums,
+    properties_of,
+    reference_table,
+    single_writer,
+    text,
+)
+from kd_rules_mcp.validation.call_graph import PKO_HANDLERS
+from kd_rules_mcp.validation.pks_export import NESTED_GROUP, nested_groups
+from kd_rules_mcp.validation.structure import SOURCE, TARGET
 
 REF_KEY = "Ссылка"
-_ENUM_REF = "ПеречислениеСсылка."
-_ENUM = "Перечисление."
-# Настройки ПКС, от которых зависит записанное значение: разные — это разные правила.
-_SETTINGS = ("КодПравилаКонвертации", "ПриводитьКДлине", "НеЗамещать")
-# У простой группировки исполняются только они: события строки — в цикле коллекции, до которого
-# её выгрузка не доходит (БСП:11079–11118, 11174–11212, 11322–11398).
-_GROUP_HANDLERS = ("ПередОбработкойВыгрузки", "ПослеОбработкиВыгрузки")
 # Флаги ПКО, при которых расхождение может быть не ошибкой обмена, а поведением правила.
 _PKO_FLAGS = {
     "НеЗамещать": "у существующих объектов приёмника значения не обновляются",
@@ -49,120 +49,121 @@ class PkoQueries:
     notes: list[str] = field(default_factory=list)
     enums: dict[str, EnumRules] = field(default_factory=dict)
     lost_search: list[str] = field(default_factory=list)
+    links: dict[str, ColumnLink] = field(default_factory=dict)
+    """Колонка в `casefold()` → правило связанного объекта."""
+    hidden: list[HiddenColumn] = field(default_factory=list)
+    """Служебные колонки: они только в запросах, в ответ не выходят."""
+    plain: tuple[str, str] | None = None
+    """Те же запросы без служебных колонок: на случай, если база их не приняла."""
+    # Только при сверке строк табличной части (`compare_tables.table_queries`).
+    table: str = ""
+    row_key: list[str] | None = None
+    owner: str = ""
+    same_owner: bool = False
+    doubts: list[str] = field(default_factory=list)
+
+
+def pko_tables(rules: ExchangeRules, code: str) -> tuple[str, str]:
+    """Таблицы источника и приёмника ПКО: `Справочник.Имя`."""
+    pko = find_rule(rules, "pko", code)
+    return reference_table(text(pko, SOURCE), "Источник"), reference_table(
+        text(pko, TARGET), "Приёмник"
+    )
 
 
 @dataclass(slots=True)
-class _Property:
-    """ПКС шапки: что пишет и почему не сверяется (`reason` пуст — сверяется)."""
+class PkoHeader:
+    """Разобранная шапка ПКО: она же даёт ключ объекта строкам табличной части."""
 
-    node: Node
-    source: str
-    target: str
-    reason: str
-    search: bool
-
-    @property
-    def label(self) -> str:
-        return (
-            self.target
-            or self.source
-            or _text(self.node, "Наименование")
-            or _text(self.node, "Код")
-        )
+    pko: Node
+    tables: tuple[str, str]
+    properties: list[Property]
+    synchronized: bool
 
     @property
-    def writes(self) -> bool:
-        """Правило заполняет реквизит приёмника (отключённое, параметр и служебное — нет)."""
-        ignored = ("disabled", "parameter", "table", "special")
-        return bool(self.target) and self.reason not in ignored
+    def compared(self) -> list[Property]:
+        return [
+            item
+            for item in self.properties
+            if not item.reason and item.target.casefold() != REF_KEY.casefold()
+        ]
+
+    def key(self, code: str, result: PkoQueries) -> list[str]:
+        """Ключ по правилу: ссылка или свойства поиска; потерянные свойства — в `result`."""
+        if self.synchronized:
+            return [REF_KEY]
+        search = [item for item in self.properties if item.search]
+        key, lost = [item.target for item in search if not item.reason], _lost_labels(search)
+        if not key:
+            raise ValueError(
+                f"у ПКО «{code}» нет ни синхронизации по идентификатору, ни свойств поиска, "
+                "которые можно сверить: передайте source_query и target_query"
+            )
+        if lost:
+            result.lost_search = lost
+            result.notes.append(
+                f"ключ неполный: свойства поиска не сверяются: {', '.join(lost)}; "
+                "повторы ключа могут быть ложными"
+            )
+        return key
 
 
-def _on(node: Node, name: str) -> bool:
-    return node.values.get(name) is True
-
-
-def _text(node: Node, name: str) -> str:
-    return str(node.values.get(name) or "").strip()
-
-
-def _table(name: str, side: str) -> str:
-    kind, dot, rest = name.partition("Ссылка.")
-    if not dot or kind not in REFERENCE_KINDS or _IDENT.fullmatch(rest) is None:
+def read_header(rules: ExchangeRules, code: str) -> PkoHeader:
+    pko = find_rule(rules, "pko", code)
+    nested = nested_groups(rules)
+    if nested:
         raise ValueError(
-            f"{side} ПКО — «{name}»: по правилу сверяются только ссылочные объекты; "
+            f"{nested[0]}: {NESTED_GROUP}; по таким правилам сверять нельзя: "
             "передайте source_query и target_query"
         )
-    return f"{kind}.{rest}"
+    listed = pko.child("Свойства")
+    return PkoHeader(
+        pko,
+        pko_tables(rules, code),
+        single_writer(list(properties_of(listed.items if listed else []))),
+        enabled(pko, "СинхронизироватьПоИдентификатору"),
+    )
 
 
-def _reason(item: Node, source: str, target: str) -> str:
-    # Такая ПКС пишет `ЗначениеПараметра`, а не реквизит (БСП:12064-12074), кроме простого типа:
-    # упрощённая выгрузка пишет реквизит и до параметра не доходит (БСП:5474-5480, 12197-12244).
-    kind = export_kind(item)
-    if kind == "parameter":
-        return "parameter"
-    if kind != "field":
-        return "special"
-    if any(_text(item, handler) for handler in PKS_HANDLERS):
-        return "handler"
-    if not target:
-        return "no_target"
-    if not source or _on(item, "ПолучитьИзВходящихДанных"):
-        return "no_source"
-    if _IDENT.fullmatch(source) is None or _IDENT.fullmatch(target) is None:
-        return "complex_name"
-    return ""
+def select_texts(
+    result: PkoQueries,
+    columns: list[tuple[str, str, str]],
+    tables: tuple[str, str],
+    wheres: tuple[str | None, str | None],
+) -> None:
+    """Тексты запросов: `columns` — выражение источника, приёмника и общий псевдоним."""
+
+    def texts(shown: list[tuple[str, str, str]]) -> tuple[str, str]:
+        source, target = (
+            "ВЫБРАТЬ "
+            + ", ".join(f"{item[side]} КАК {item[2]}" for item in shown)
+            + f" ИЗ {table} КАК Т"
+            + (f" ГДЕ {where}" if where else "")
+            for side, (table, where) in enumerate(zip(tables, wheres, strict=True))
+        )
+        return source, target
+
+    hidden = [(item.source, item.target, item.alias) for item in result.hidden]
+    result.source, result.target = texts(columns + hidden)
+    result.plain = texts(columns) if hidden else None
 
 
-def _header(items: list[Node], forced: str = "", nested: bool = False) -> Iterator[_Property]:
-    """ПКС шапки; простая группировка раскрывается, коллекция — одна запись `table`."""
-    for item in items:
-        # Пробелы справа БСП у имени снимает (БСП:4260-4264).
-        source, target = (side_name(item, side).rstrip() for side in (SOURCE, TARGET))
-        reason = "disabled" if item.attrs.get("Отключить") is True else forced
-        if item.tag != "Группа":
-            # `Обязательное` ведёт в ту же таблицу поиска, что и `Поиск` (БСП:5344–5350). Группа
-            # читается без неё: её свойства в поиск не входят (БСП:5331).
-            search = _is_search(item) and not nested
-            own = _reason(item, source, target)
-            # Обработчик группы не делает параметр или служебную ПКС записью в реквизит.
-            if reason == "handler" and own in ("parameter", "special"):
-                reason = own
-            yield _Property(item, source, target, reason or own, search)
-            continue
-        if not reason and export_kind(item) != "group":
-            reason = "special"
-        if not is_plain_group(item):
-            yield _Property(item, source, target, reason or "table", False)
-        else:
-            if not reason and any(_text(item, handler) for handler in _GROUP_HANDLERS):
-                reason = "handler"
-            yield from _header(item.items, reason, True)
+def has_global_handler(rules: ExchangeRules) -> bool:
+    """`ПередКонвертациейОбъекта` исполняется перед каждым ПКО и может заменить объект."""
+    return bool(text(rules.root, "ПередКонвертациейОбъекта"))
 
 
-def _single_writer(properties: list[_Property]) -> list[_Property]:
-    """Один приёмник пишут разные ПКС — итог зависит от порядка и обработчиков: не сверяется.
+def global_notes(rules: ExchangeRules) -> list[str]:
+    if not has_global_handler(rules):
+        return []
+    return [
+        "глобальный обработчик ПередКонвертациейОбъекта исполняется для каждого значения "
+        "по правилу и может его заменить (БСП:493–533)"
+    ]
 
-    Одинаковые ПКС (тот же источник и настройки, без обработчиков) — одна.
-    """
-    writers: dict[str, set[tuple[str, ...]]] = {}
-    for item in properties:
-        if item.writes:
-            same = (item.source.casefold(), item.reason, *(_text(item.node, n) for n in _SETTINGS))
-            writers.setdefault(item.target.casefold(), set()).add(same)
-    result: list[_Property] = []
-    seen: dict[str, _Property] = {}
-    for item in properties:
-        name = item.target.casefold()
-        if not item.reason:
-            if len(writers[name]) > 1:
-                item.reason = "several_rules"
-            elif name in seen:
-                seen[name].search |= item.search
-                continue
-            seen[name] = item
-        result.append(item)
-    return result
+
+def skipped_view(properties: list[Property]) -> list[dict[str, str]]:
+    return [{"property": item.label, "reason": item.reason} for item in properties if item.reason]
 
 
 def pko_queries(
@@ -173,85 +174,48 @@ def pko_queries(
     key: list[str] | None = None,
 ) -> PkoQueries:
     """Два запроса с псевдонимами — именами приёмника. Отбор — по таблице `Т`."""
-    pko = find_rule(rules, "pko", code)
-    nested = nested_groups(rules)
-    if nested:
-        raise ValueError(
-            f"{nested[0]}: {NESTED_GROUP}; по таким правилам сверять нельзя: "
-            "передайте source_query и target_query"
-        )
-    tables = (
-        _table(_text(pko, SOURCE), "Источник"),
-        _table(_text(pko, TARGET), "Приёмник"),
-    )
-    listed = pko.child("Свойства")
-    properties = _single_writer(list(_header(listed.items if listed else [])))
-    compared = [
-        item
-        for item in properties
-        if not item.reason and item.target.casefold() != REF_KEY.casefold()
-    ]
+    header = read_header(rules, code)
+    compared = header.compared
     result = PkoQueries("", "", list(key or []))
-    result.skipped = [
-        {"property": item.label, "reason": item.reason} for item in properties if item.reason
-    ]
-    search = [item for item in properties if item.search]
-    lost = _lost_labels(search)
-    synchronized = _on(pko, "СинхронизироватьПоИдентификатору")
-    if not result.key:
-        if synchronized:
-            result.key = [REF_KEY]
-        else:
-            result.key = [item.target for item in search if not item.reason]
-            if lost and result.key:
-                result.lost_search = lost
-                result.notes.append(
-                    f"ключ неполный: свойства поиска не сверяются: {', '.join(lost)}; "
-                    "повторы ключа могут быть ложными"
-                )
+    result.skipped = skipped_view(header.properties)
+    result.key = result.key or header.key(code, result)
     index = index_rules(rules)
-    implicit = _implicit_enums(index)
-    result.enums = {
-        item.target.casefold(): _column_enums(index, item, implicit) for item in compared
-    }
-    if not result.key:
-        raise ValueError(
-            f"у ПКО «{code}» нет ни синхронизации по идентификатору, ни свойств поиска, "
-            "которые можно сверить: передайте source_query и target_query"
-        )
+    enums = implicit_enums(index)
+    names = [item.target for item in compared]
+    builder = LinkBuilder(index, enums, names, handler=has_global_handler(rules))
     # Без синхронизации по идентификатору UUID у сторон свои, сверять их нечего. С ней ссылка
     # читается и при другом ключе: иначе чужой объект с тем же кодом сошёл бы за пришедший.
-    by_ref = synchronized or REF_KEY.casefold() in {name.casefold() for name in result.key}
-    pairs = [(REF_KEY, REF_KEY)] if by_ref else []
-    pairs += [(item.source, item.target) for item in compared]
-    result.source, result.target = (
-        "ВЫБРАТЬ "
-        + ", ".join(f"Т.{pair[side]} КАК {pair[1]}" for pair in pairs)
-        + f" ИЗ {table} КАК Т"
-        + (f" ГДЕ {where}" if where else "")
-        for side, (table, where) in enumerate(
-            zip(tables, (source_where, target_where), strict=True)
-        )
-    )
-    if _text(rules.root, "ПередКонвертациейОбъекта"):
-        result.notes.append(
-            "глобальный обработчик ПередКонвертациейОбъекта исполняется для каждого значения "
-            "по правилу и может его заменить (БСП:493–533)"
-        )
-    result.notes += _notes(pko, compared, result.skipped)
+    by_ref = header.synchronized or REF_KEY.casefold() in {name.casefold() for name in result.key}
+    columns = [(f"Т.{REF_KEY}", f"Т.{REF_KEY}", REF_KEY)] if by_ref else []
+    for item in compared:
+        pair = f"Т.{item.source}", f"Т.{item.target}"
+        columns.append((*pair, item.target))
+        result.enums[item.target.casefold()] = column_enums(index, item, enums)
+        link = builder.column(item, *pair)
+        if link is not None:
+            result.links[item.target.casefold()] = link
+    result.hidden = builder.hidden
+    select_texts(result, columns, header.tables, (source_where, target_where))
+    result.notes += global_notes(rules)
+    result.notes += rule_notes(header.pko) + column_notes(compared, result.skipped)
     return result
 
 
-def _notes(pko: Node, compared: list[_Property], skipped: list[dict[str, str]]) -> list[str]:
-    """Чем правило само объясняет расхождения."""
+def rule_notes(pko: Node) -> list[str]:
+    """Чем само ПКО объясняет расхождения."""
     notes = []
-    handlers = [name for name in PKO_HANDLERS if _text(pko, name)]
+    handlers = [name for name in PKO_HANDLERS if text(pko, name)]
     if handlers:
         notes.append(f"обработчики ПКО могут менять значения: {', '.join(handlers)}")
-    if _text(pko, "ПоследовательностьПолейПоиска"):
+    if text(pko, "ПоследовательностьПолейПоиска"):
         notes.append("поля поиска задаёт обработчик ПоследовательностьПолейПоиска")
-    notes += [f"{name}: {text}" for name, text in _PKO_FLAGS.items() if _on(pko, name)]
-    kept = [item.target for item in compared if _on(item.node, "НеЗамещать")]
+    return notes + [f"{name}: {why}" for name, why in _PKO_FLAGS.items() if enabled(pko, name)]
+
+
+def column_notes(compared: list[Property], skipped: list[dict[str, str]]) -> list[str]:
+    """Чем расхождения объясняют сами свойства."""
+    notes = []
+    kept = [item.target for item in compared if enabled(item.node, "НеЗамещать")]
     if kept:
         notes.append(f"НеЗамещать: у найденных объектов не обновляются {', '.join(kept)}")
     cut = [item.target for item in compared if item.node.values.get("ПриводитьКДлине")]
@@ -262,7 +226,7 @@ def _notes(pko: Node, compared: list[_Property], skipped: list[dict[str, str]]) 
     return notes
 
 
-def _lost_labels(search: list[_Property]) -> list[str]:
+def _lost_labels(search: list[Property]) -> list[str]:
     """Метки поиска вне ключа. `disabled` и `parameter` в поиск приёмника не входят."""
     found: list[str] = []
     seen: set[str] = set()
@@ -274,47 +238,3 @@ def _lost_labels(search: list[_Property]) -> list[str]:
         seen.add(item.label)
         found.append(item.label)
     return found
-
-
-def _enum_type(source: str) -> str:
-    """Тип ячейки сверки `Перечисление.Имя` из `Источник` ПКО."""
-    text = source.strip()
-    if text.casefold().startswith(_ENUM_REF.casefold()):
-        return _ENUM + text[len(_ENUM_REF) :]
-    return text
-
-
-def _enum_rule(pko: Node) -> EnumRule:
-    """ПКЗ одного ПКО; повтор значения — последний (`Значения.Вставить`, БСП:5557)."""
-    values: dict[str, str] = {}
-    listed = pko.child("Значения")
-    for item in listed.walk() if listed is not None else []:
-        source = _text(item, SOURCE)
-        if source:
-            values[source.casefold()] = _text(item, TARGET)
-    target = _text(pko, TARGET)
-    return EnumRule(
-        values=values,
-        to_enum=_ENUM_REF in target,
-        source_type=_enum_type(_text(pko, SOURCE)),
-        handler=bool(_text(pko, "ПередВыгрузкой")),
-    )
-
-
-def _implicit_enums(index: RulesIndex) -> dict[str, EnumRule]:
-    """Последнее ПКО каждого перечисления: ключ — `Перечисление.Имя` в `casefold()`."""
-    found: dict[str, EnumRule] = {}
-    prefix = _ENUM_REF.casefold()
-    for source, pko in index.by_source.items():
-        if source.startswith(prefix):
-            found[_enum_type(source).casefold()] = _enum_rule(pko)
-    return found
-
-
-def _column_enums(index: RulesIndex, item: _Property, implicit: dict[str, EnumRule]) -> EnumRules:
-    """Правило колонки: код ПКС без краевых пробелов или неявный выбор по типу значения."""
-    code = _text(item.node, "КодПравилаКонвертации")
-    if code:
-        found = rule_for(index, code, "")
-        return EnumRules(True, _enum_rule(found[0]) if found is not None else None, {})
-    return EnumRules(False, None, implicit)

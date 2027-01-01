@@ -208,7 +208,8 @@
   [tools.md](tools.md#boundaries-and-safety)): `rules_save`, `rules_pack`, `handlers_export`,
   `handlers_extension_build`,
   `registration_retarget`, `ed_authoring_build`, `live_rules_install`, `live_nodes_setup`, `live_exchange_run`,
-  `live_registration_check`. Вызвать их нельзя.
+  `live_registration_check`, `live_scenario_save`, `live_scenario_run` (и команда `python -m kd_rules_mcp.scenario`).
+  Вызвать их нельзя.
 - Папки живых правил (`rules_dir`) и выгрузки расширений подключаются к контейнеру только на чтение — запись
   закрыта и на уровне Docker.
 - Остаётся всё чтение: структуры, `rules_open` → `rules_overview`, `rules_list`, `rules_get`, `rules_trace`,

@@ -6,7 +6,7 @@ import hashlib
 import pytest
 
 from kd_rules_mcp.errors import LiveParseError
-from kd_rules_mcp.live.codegen import exchange, files, plans, rules
+from kd_rules_mcp.live.codegen import exchange, files, plans, record, rules
 from kd_rules_mcp.live.codegen.registration import registration_code
 from kd_rules_mcp.live.response import literal
 from kd_rules_mcp.live.runs import download_rule
@@ -19,6 +19,9 @@ FORBIDDEN = (
     "ЗарегистрироватьИзменения",
     "УдалитьРегистрациюИзменений",
 )
+
+
+TEXT = {"type": "Строка", "value": VALUE}
 
 
 def snippets():
@@ -43,6 +46,19 @@ def snippets():
         (exchange.export_object(VALUE, VALUE, VALUE, VALUE), False),
         (exchange.import_message(VALUE, VALUE, b"message"), False),
         (exchange.import_file(VALUE, VALUE, VALUE), False),
+        (exchange.import_file(VALUE, VALUE, VALUE, outcome=True), False),
+        (record.describe_code(VALUE, [VALUE], [(VALUE, TEXT)]), True),
+        (record.select_code("Документ.Счет", ["Номер"], "Т.Номер = &Н", {"Н": VALUE}, 20), True),
+        (record.marked_count_code("Справочник.Имя", "Наименование", VALUE), True),
+        (
+            record.write_code("Документ.Счет", VALUE, VALUE, VALUE, {"Номер": TEXT}, create=True),
+            False,
+        ),
+        (
+            record.write_code("Задача.Имя", VALUE, VALUE, VALUE, {"Номер": TEXT}, create=False),
+            False,
+        ),
+        (record.mark_code("Справочник.Имя", VALUE, VALUE, VALUE), False),
         (files.begin_file_code(), False),
         (files.append_chunk_code(VALUE, "YQ=="), False),
         (files.delete_file_code(VALUE), False),
