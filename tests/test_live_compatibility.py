@@ -13,6 +13,8 @@ from kd_rules_mcp.server import create_server
 from tests.test_live_tools import Database, exchange_args, ok
 from tests.test_live_tools import setup as setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 class CompatibilityBase:
     """Сторона платформы проверяет код, возвращает только текст протокола."""

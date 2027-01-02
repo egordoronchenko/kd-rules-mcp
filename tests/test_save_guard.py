@@ -23,6 +23,8 @@ from kd_rules_mcp.service import Kd2Service, PathMap, Settings
 from kd_rules_mcp.service.file_links import _hash_file
 from tests.test_service_registration_retarget import setup as retarget_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 NAME = "Наименование"
 
@@ -325,6 +327,25 @@ def test_known_versions_absent_in_old_snapshot(tmp_path: Path) -> None:
     # Отказ снимает один повтор с хешем.
     _save(restored, projects[1], edited, expected_sha256=_sha(edited))
     _save(restored, projects[1], edited)
+
+
+@pytest.mark.parametrize("difference", ["size", "time"])
+def test_known_versions_absent_one_difference_is_enough(tmp_path: Path, difference: str) -> None:
+    """Снимок прежнего сервера: сменился только размер или только время — версия неизвестна."""
+    service = _service(tmp_path)
+    path = _rules(tmp_path / "ws")
+    project = _open(service, path)
+    _patch_meta(_meta(service, project), "known_versions")
+    before = path.stat()
+    if difference == "size":
+        path.write_bytes(path.read_bytes() + b"\n")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    else:
+        os.utime(path, (1, 1))
+    after = path.stat()
+    assert (after.st_size != before.st_size) == (difference == "size")
+    assert (after.st_mtime_ns != before.st_mtime_ns) == (difference == "time")
+    _changed(Kd2Service(service.settings), project, path)
 
 
 def test_known_versions_of_old_snapshot_use_saved_hash(tmp_path: Path) -> None:

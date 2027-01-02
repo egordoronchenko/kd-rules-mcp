@@ -12,6 +12,8 @@ from kd_rules_mcp.server import error_payload
 from tests.test_live_tools import exchange_args, ok
 from tests.test_live_tools import setup as setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def install(service, files, base="source.sandbox"):
     preview = service.live_rules_install(base, "План", files)

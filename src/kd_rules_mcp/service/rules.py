@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from kd_rules_mcp.authoring.edits import (
-    CONVERSION_KIND,
     create_pko_many,
     create_pko_with_properties,
     create_rule,
@@ -19,6 +18,7 @@ from kd_rules_mcp.authoring.edits import (
 from kd_rules_mcp.authoring.pack import collect, pack_rules
 from kd_rules_mcp.authoring.workspace import (
     RulesProject,
+    ValidationInputs,
     file_changed,
     identity_path,
     parse_sha256,
@@ -29,7 +29,7 @@ from kd_rules_mcp.kd2.model import ExchangeRules, RegistrationRules, RulesDocume
 from kd_rules_mcp.kd2.rules_io import load_rules
 from kd_rules_mcp.projects import resolve
 from kd_rules_mcp.service.base import ServiceBase
-from kd_rules_mcp.service.checks import validation_report
+from kd_rules_mcp.service.checks import plans_view, validation_report
 from kd_rules_mcp.service.views import (
     PKS_SECTION,
     REGISTRATION_SECTION,
@@ -49,7 +49,9 @@ from kd_rules_mcp.service.views import (
     rule_group,
     slice_rows,
 )
+from kd_rules_mcp.validation.handlers import CONVERSION_KIND, public_kind
 from kd_rules_mcp.validation.report import ValidationReport
+from kd_rules_mcp.validation.rules_plan import require_asked_plan
 
 # Столько ошибок проверки попадает в отказ и в ответ записи с подтверждением.
 _SAVE_ERRORS_LIMIT = 50
@@ -138,7 +140,7 @@ class RulesMixin(ServiceBase):
         self, project_id: str, section: str, text: str | None, offset: int, limit: int
     ) -> dict[str, Any]:
         with self._lock:
-            rows = listed_rule_rows(self._document(project_id), section)
+            rows = listed_rule_rows(self._document(project_id), public_kind(section))
         if text:
             needle = text.casefold()
             if section == PKS_SECTION:
@@ -170,6 +172,7 @@ class RulesMixin(ServiceBase):
                 return pro_view(node, address, group)
             if not isinstance(document, ExchangeRules):
                 raise Kd2Error(f"Проект «{project_id}» не загружен")
+            kind = public_kind(kind)
             if kind == CONVERSION_KIND:
                 page_limit(limit)
                 find_rule(document, kind, key, owner)
@@ -187,13 +190,14 @@ class RulesMixin(ServiceBase):
         target_structure: str | None = None,
         exchange_project_id: str | None = None,
         expected_sha256: str | None = None,
+        exchange_plan: str | None = None,
     ) -> dict[str, Any]:
         """Проверяет правила как `rules_validate` и пишет XML. Ошибки без подтверждения — отказ.
 
         Сначала путь, `overwrite` и содержимое файла на диске, затем проверка правил. Файл изменил
         кто-то другой — `file_changed`; заменить именно эту версию разрешает `expected_sha256`.
-        Запись с ошибками — только при `acknowledge_errors`. Без явной тройки структур берётся
-        последняя успешная `rules_validate` этого проекта; пропавшие из кэша отбрасываются.
+        Запись с ошибками — только при `acknowledge_errors`. Без явных структур, парного проекта и
+        плана берутся входы последней успешной `rules_validate`; пропавшие из кэша отбрасываются.
         """
         expected = parse_sha256(expected_sha256)
         with self._lock, self._agent_file_changed():
@@ -207,17 +211,23 @@ class RulesMixin(ServiceBase):
             seen = expected if current is None else hashlib.sha256(current).hexdigest()
             document = self._document(project_id)
             project = self.workspace.get(project_id)
-            source_id, target_id, exchange_id, dropped = self._validation_inputs(
-                project, source_structure, target_structure, exchange_project_id
+            (source_id, target_id, exchange_id, plan), dropped = self._validation_inputs(
+                project, source_structure, target_structure, exchange_project_id, exchange_plan
             )
             with self._sides(source_id, target_id) as (source, target):
-                paired = self._paired(document, exchange_id, project.source_path)
-                report = validation_report(document, source, target, project.source_path, paired)
+                paired = self._paired(document, exchange_id, project.rules_path)
+                clues = self._plan_clues(document, paired, project.rules_path, plan)
+                # Запомненный план, пропавший из структуры, назовёт пропуск: запись он не держит.
+                if exchange_plan is not None and isinstance(document, ExchangeRules):
+                    require_asked_plan(clues, (source, target))
+                report = validation_report(document, source, target, clues, paired)
+                plans = plans_view(document, clues, source, target)
             validation = _validation_view(
                 report,
                 _used_structures(source_id, target_id, exchange_id),
                 dropped,
             )
+            validation |= plans
             error_items = [issue.to_dict() for issue in report.errors]
             if error_items and not acknowledge_errors:
                 raise RulesSaveErrorsError(
@@ -275,23 +285,23 @@ class RulesMixin(ServiceBase):
         source_structure: str | None,
         target_structure: str | None,
         exchange_project_id: str | None,
-    ) -> tuple[str | None, str | None, str | None, list[str]]:
-        """Явная тройка целиком, если передан хотя бы один аргумент; иначе запомненная.
+        exchange_plan: str | None = None,
+    ) -> tuple[ValidationInputs, list[str]]:
+        """Явные входы целиком, если передан хотя бы один аргумент; иначе запомненные.
 
         Пустой идентификатор — сторона не задана. Запомненная структура, которой нет в кэше,
         и проект обмена, которого уже нет среди открытых, отбрасываются. Явно переданная
         неизвестная структура здесь не проверяется: её откроет `_sides`, как в `rules_validate`.
         """
-        if (
-            source_structure is not None
-            or target_structure is not None
-            or exchange_project_id is not None
-        ):
-            return source_structure, target_structure, exchange_project_id, []
+        explicit = ValidationInputs(
+            source_structure, target_structure, exchange_project_id, exchange_plan
+        )
+        if any(item is not None for item in explicit):
+            return explicit, []
         remembered = project.validation_inputs
         if remembered is None:
-            return None, None, None, []
-        source, target, exchange = remembered
+            return explicit, []
+        source, target, exchange, plan = remembered
         dropped: list[str] = []
         if source and not self.store.exists(source):
             dropped.append(f"source:{source}")
@@ -302,7 +312,7 @@ class RulesMixin(ServiceBase):
         if exchange and exchange not in self.workspace.ids():
             dropped.append(f"exchange_project:{exchange}")
             exchange = None
-        return source, target, exchange, dropped
+        return ValidationInputs(source, target, exchange, plan), dropped
 
     def rules_pack(
         self,
@@ -324,6 +334,8 @@ class RulesMixin(ServiceBase):
                 )
             }
             files = collect(source_dir, explicit)
+            for file in files.values():
+                self._readable(file)
             default = source_dir.name if source_dir is not None else files["exchange"].stem
             destination = self._writable(path or f"{default}.zip")
             # Манифест тоже проходит проверку пути, в том числе существующих симлинков.
@@ -408,10 +420,10 @@ class RulesMixin(ServiceBase):
     def rule_create(
         self, project_id: str, kind: str, key: str, group: str = "", **options: Any
     ) -> dict[str, Any]:
-        return self._edit(create_rule, project_id, kind, key, group=group, **options)
+        return self._edit(create_rule, project_id, public_kind(kind), key, group=group, **options)
 
     def rule_update(self, project_id: str, kind: str, key: str, **options: Any) -> dict[str, Any]:
-        return self._edit(update_rule, project_id, kind, key, **options)
+        return self._edit(update_rule, project_id, public_kind(kind), key, **options)
 
     def rule_update_many(
         self,
@@ -441,7 +453,7 @@ class RulesMixin(ServiceBase):
             rules = self._exchange(project_id)
             batch = update_rules(
                 rules,
-                kind,
+                public_kind(kind),
                 fields,
                 owner=owner,
                 keys=keys,
@@ -505,7 +517,9 @@ class RulesMixin(ServiceBase):
     ) -> dict[str, Any]:
         with self._lock, self._sides(source_structure, target_structure) as (source, target):
             rules = self._exchange(project_id)
-            result = delete_rule(rules, kind, key, owner=owner, source=source, target=target)
+            result = delete_rule(
+                rules, public_kind(kind), key, owner=owner, source=source, target=target
+            )
             return self._edited(project_id, result)
 
     def pko_create_from_candidates(

@@ -27,6 +27,7 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from kd_rules_mcp.kd2.bsl_text import strip_comments
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules
 from kd_rules_mcp.kd2.schema import CONVERSION_EVENTS
 from kd_rules_mcp.links import refuse_links
@@ -538,6 +539,21 @@ HANDLER_PARAMS: dict[str, tuple[str, ...]] = {
     "Параметры_ПослеЗагрузкиПараметра": ("Имя", "Значение"),
 }
 
+# Корень правил в модели — `exchange_rules`; инструменты называют события конвертации
+# `conversion` и принимают оба имени. Других синонимов у видов нет.
+CONVERSION_KIND = "conversion"
+_ROOT_KIND = "exchange_rules"
+
+
+def public_kind(kind: str) -> str:
+    """Имя вида в ответах инструментов."""
+    return CONVERSION_KIND if kind == _ROOT_KIND else kind
+
+
+def _model_kind(kind: str) -> str:
+    return _ROOT_KIND if kind == CONVERSION_KIND else kind
+
+
 # Вид узла и тег события в модели → область макета.
 # Суффикс области — имя реквизита КД без префикса «Алгоритм»
 # (ВыгрузкаОбработчиков, ObjectModule.bsl:1120–1216). Тег XML короче:
@@ -570,6 +586,17 @@ EVENT_AREAS: dict[tuple[str, str], str] = {
     ("pod", "ПередУдалениемОбъекта"): "ПОД_ПередУдалениемОбъекта",
     ("parameter", "ПослеЗагрузкиПараметра"): "Параметры_ПослеЗагрузкиПараметра",
 }
+
+
+def handler_events(node: Node) -> list[str]:
+    """События узла с непустым обработчиком; одни комментарии — пустой."""
+    texts = {event: node.values.get(event) for kind, event in EVENT_AREAS if kind == node.kind.name}
+    return [
+        event
+        for event, text in texts.items()
+        if isinstance(text, str) and strip_comments(text).strip()
+    ]
+
 
 # Строки области в макете ПараметрыОбработчиков: строка ``#Область`` и параметры (как в
 # комментариях ``HANDLER_PARAMS``).
@@ -720,7 +747,7 @@ def handler_area(kind: str | None, handler: str) -> tuple[str, str, str]:
     wanted = handler.casefold()
     if kind:
         for (found_kind, tag), area in EVENT_AREAS.items():
-            if found_kind == kind and tag.casefold() == wanted:
+            if found_kind == _model_kind(kind) and tag.casefold() == wanted:
                 return found_kind, tag, area
         raise KeyError(handler)
     for (found_kind, tag), area in EVENT_AREAS.items():

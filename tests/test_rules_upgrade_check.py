@@ -27,6 +27,8 @@ from kd_rules_mcp.validation.upgrade import (
 )
 from tests.sqlite_structure import StructureBuilder
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 MD83 = DATA / "md83exp_small.xml"
 DUMP = DATA / "xmldump"
@@ -306,6 +308,53 @@ def test_affected_removed_used(tmp_path: Path) -> None:
     removed = {item["path"]: item["used_by"] for item in source_row["removed"]}
     assert removed["Код"] == ["ПКО «Валюты» / ПКС Код"]
     assert removed["Курсы.Курс"] == ["ПКО «Валюты» / ПКС Курсы/Курс"]
+    old.close()
+    new.close()
+
+
+def test_affected_removed_used_on_target_only(tmp_path: Path) -> None:
+    """Реквизит приёмника ищется по имени приёмника ПКС, а не по имени источника."""
+    old, new = _catalog_pair(tmp_path)
+    xml = _rules_xml(_pko("Валюты", PKO_CATALOG, PKO_CATALOG, _pks("Наименование", "Код")))
+    diff = compare_structures(old, new)
+    rows = affected_rules(
+        load_exchange_rules(xml),
+        {"source": diff, "target": diff},
+        {"source": old, "target": old},
+        {"source": new, "target": new},
+        [],
+    )
+    used = {
+        row["side"]: item["used_by"]
+        for row in rows
+        for item in row["removed"]
+        if item["path"] == "Код"
+    }
+    assert used == {"source": [], "target": ["ПКО «Валюты» / ПКС Код"]}
+    old.close()
+    new.close()
+
+
+def test_affected_rows_with_used_change_come_first(tmp_path: Path) -> None:
+    """Первой идёт строка с используемым изменением, хотя её ПКО стоит позже и в правилах,
+    и по алфавиту."""
+    paths = []
+    for name, kind in (("old", "Строка"), ("new", "Число")):
+        builder = StructureBuilder(tmp_path / f"{name}.sqlite")
+        for catalog in ("А", "Я"):
+            builder.add("Справочник", catalog, (("Реквизит", "Поле", "", kind, ()),))
+        builder.conn.commit()
+        paths.append(tmp_path / f"{name}.sqlite")
+    old, new = (_open_built(path) for path in paths)
+    xml = _rules_xml(
+        _pko("А", "СправочникСсылка.А", "СправочникСсылка.А")
+        + _pko("Я", "СправочникСсылка.Я", "СправочникСсылка.Я", _pks("Поле", "Поле"))
+    )
+    rows = _affected_source(xml, old, new)
+    assert [(row["address"], row["changed"][0]["used_by"]) for row in rows] == [
+        ("ПКО «Я»", ["ПКО «Я» / ПКС Поле"]),
+        ("ПКО «А»", []),
+    ]
     old.close()
     new.close()
 
@@ -766,7 +815,17 @@ def test_service_target_updated(tmp_path: Path) -> None:
     assert result["structures"]["source"]["new"]["id"] == "src-old"
     assert result["structures"]["target"]["old"]["id"] == "tgt-old"
     assert result["structures"]["target"]["new"]["id"] == "tgt-new"
-    assert result["structures"]["target"]["new"]["config_version"] == "1.0.0.2"
+    versions = {
+        (side, run): info["config_version"]
+        for side, runs in result["structures"].items()
+        for run, info in runs.items()
+    }
+    assert versions == {
+        ("source", "old"): "1.0.0.1",
+        ("source", "new"): "1.0.0.1",
+        ("target", "old"): "1.0.0.1",
+        ("target", "new"): "1.0.0.2",
+    }
     assert result["counts"]["new"] >= 1
     assert any(item["check"] == "structure.pks_target" for item in result["items"])
 
@@ -859,7 +918,9 @@ def test_service_boundary_in_summary(tmp_path: Path) -> None:
     cloned = _clone_structure(service, "tgt-old", "tgt-new")
     _bump_version(cloned)
     result = service.rules_upgrade_check(project, new_target_structure="tgt-new")
+    assert (result["counts"]["new"], result["counts"]["mentions"]) == (0, 0)
     assert "вычисленные имена" in result["summary"]
+    assert "общих алгоритмах" in result["summary"]
     assert "текстовое совпадение" in result["summary"]
     assert "полей поиска" in result["summary"]
     assert "обработчиках выгрузки" in result["summary"]
@@ -1457,6 +1518,8 @@ def test_mentions_full_value_and_constant(tmp_path: Path) -> None:
     assert ("алгоритм «Ал»", "Константа.Конст1", "full_name") in names
     assert ("ПКО «Чужое»", "Перечисление.Э.Нет", "full_name") in names
     assert ("Конвертация", "Перечисление.Э.Нет", "full_name") in names
+    lines = {row["name"]: row["line"] for row in rows if row["address"] == "алгоритм «Ал»"}
+    assert lines == {"Перечисление.Э.Нет": 1, "ПланСчетов.Хоз.Касса": 2, "Константа.Конст1": 3}
     clean = _rules_xml(
         _pko("Чужое", "СправочникСсылка.А", "СправочникСсылка.А"),
         extra=(
@@ -1918,8 +1981,7 @@ def test_gone_object_removed_summary(tmp_path: Path) -> None:
         [],
     )
     count = annotate_gone(gone, affected)
-    assert count >= 1
-    assert any(row.get("object_removed") is True for row in gone)
+    assert count == sum(row.get("object_removed") is True for row in gone) >= 1
     assert all(
         row.get("object_removed") is True
         for row in gone
@@ -1938,6 +2000,7 @@ def test_gone_object_removed_summary(tmp_path: Path) -> None:
         [],
         count,
     )
+    assert re.search(rf"с удалённым объектом: {count}\b", text)
     assert "не доказывает исправления" in text
     kept = StructureBuilder(tmp_path / "kept.sqlite")
     kept.add("Справочник", "А", (("Реквизит", "Х", "", "Строка", ()),))

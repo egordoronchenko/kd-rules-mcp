@@ -1,19 +1,21 @@
 """Инструменты структур метаданных и списка проектов."""
 
-import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from kd_rules_mcp.errors import Kd2Error
 from kd_rules_mcp.projects import resolve
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.views import (
+    extended_structure_id,
     page_limit,
     page_view,
     project_base_view,
     project_structure_id,
     require_found,
 )
+from kd_rules_mcp.structures.extensions import dump_header, extension_folder, extension_names
 from kd_rules_mcp.structures.queries import (
     compare_structures,
     describe_object,
@@ -21,19 +23,7 @@ from kd_rules_mcp.structures.queries import (
     list_objects,
     object_values,
 )
-
-
-def _extension_list(raw: object) -> list[object]:
-    """Список расширений из meta: в кэше это JSON-строка."""
-    if isinstance(raw, list):
-        return raw
-    if not isinstance(raw, str) or not raw.strip():
-        return []
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    return parsed if isinstance(parsed, list) else []
+from kd_rules_mcp.structures.store import same_id
 
 
 class StructuresMixin(ServiceBase):
@@ -51,7 +41,7 @@ class StructuresMixin(ServiceBase):
                     "version": meta.get("config_version", ""),
                     "source": meta.get("source", ""),
                     "source_path": self._host_text(meta.get("source_path", "")),
-                    "extensions": _extension_list(meta.get("extensions", "[]")),
+                    "extensions": extension_names(meta),
                     "loaded_at": meta.get("loaded_at", ""),
                 }
             )
@@ -108,7 +98,12 @@ class StructuresMixin(ServiceBase):
         configuration_id: str = "full",
         structure_id: str | None = None,
         force: bool = False,
+        extension_paths: Sequence[str] = (),
     ) -> dict[str, Any]:
+        """Структура конфигурации проекта; `extension_paths` — расширения сверх его списка.
+
+        С ними это другая структура со своим идентификатором: структура проекта остаётся прежней.
+        """
         catalog = self._catalog()
         config = catalog.configuration(project_id, configuration_id)
         folder = self.settings.project_dirs.get(project_id)
@@ -118,14 +113,42 @@ class StructuresMixin(ServiceBase):
                 f"Папка проекта «{project_id}» на сервере не задана (projects.local.yaml → "
                 f"scripts/setup_local.py); заданы: {known}"
             )
+        extra = [self._extension_path(item) for item in extension_paths]
         main = resolve(folder, config.dump)
         extensions = [resolve(folder, item) for item in config.extensions]
         for path in (main, *extensions):
             if not path.is_dir():
                 raise Kd2Error(f"Нет каталога выгрузки {self._host(path)}")
-        target_id = structure_id or project_structure_id(project_id, configuration_id)
+        own_id = project_structure_id(project_id, configuration_id)
+        names = [(dump_header(path) or ("",))[0] for path in extensions]
+        added: list[str] = []
+        for path in extra:
+            header = dump_header(path)
+            if header is None:
+                raise Kd2Error(f"Нет выгрузки расширения {self._host(path)}: нужна папка XML")
+            if header[0].casefold() in {name.casefold() for name in (*names, *added)}:
+                raise Kd2Error(
+                    f"Расширение «{header[0]}» уже есть в структуре «{own_id}» или передано дважды"
+                )
+            extensions.append(path)
+            added.append(header[0])
+        if added and structure_id is not None and same_id(structure_id, own_id):
+            raise Kd2Error(
+                f"Идентификатор «{own_id}» — структура самого проекта: для структуры с "
+                "extension_paths дайте другой или не задавайте"
+            )
+        target_id = structure_id or extended_structure_id(own_id, added)
         result = self.store.load_xml(target_id, main, extensions, force=force)
-        return {**self._load_view(result), "project": project_id, "configuration": config.id}
+        return {
+            **self._load_view(result),
+            "project": project_id,
+            "configuration": config.id,
+            "extensions": extension_names(self.store.meta(target_id)),
+        }
+
+    def _extension_path(self, raw: str) -> Path:
+        """Папка расширения или комплекта сервера, где расширение лежит в `extension`."""
+        return self._readable(extension_folder(self._read_path(raw)))
 
     def structure_load_md83exp(
         self, structure_id: str, path: str, force: bool = False
@@ -141,7 +164,7 @@ class StructuresMixin(ServiceBase):
         force: bool = False,
     ) -> dict[str, Any]:
         main = self._read_path(configuration_path)
-        extensions = [self._read_path(item) for item in extension_paths]
+        extensions = [self._extension_path(item) for item in extension_paths]
         return self._load_view(self.store.load_xml(structure_id, main, extensions, force=force))
 
     def structure_objects(

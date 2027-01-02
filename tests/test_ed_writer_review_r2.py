@@ -25,6 +25,8 @@ from tests.test_ed_writer_review import checks, imported, plan
 from tests.test_ed_writer_values import commit_batch, value_model
 from tests.test_service_ed_writer import writer_setup as writer_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def code_reference_model(name="Target", event="ПриОтправкеДанных"):
     model = value_model()

@@ -28,6 +28,8 @@ from tests.test_ed_writer_candidates import add_prop, structure
 from tests.test_service_ed_writer import files_at
 from tests.test_service_ed_writer import writer_setup as writer_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 RULES = DATA / "migration/ExchangeRules.xml"
 

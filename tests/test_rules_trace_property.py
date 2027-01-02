@@ -7,6 +7,8 @@ import pytest
 from kd_rules_mcp.errors import Kd2Error
 from kd_rules_mcp.service import Kd2Service, Settings
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def _open(tmp_path: Path, xml: str, name: str = "ExchangeRules.xml") -> tuple[Kd2Service, str]:
     service = Kd2Service(Settings(cache_dir=tmp_path / "cache", workspace=tmp_path / "work"))
@@ -154,6 +156,106 @@ def test_rules_value_rule_by_type(tmp_path: Path) -> None:
         "code": "Лица",
         "address": "ПКО «Лица»",
     }
+
+
+@pytest.mark.parametrize("codes", [("Первое", "Второе"), ("Второе", "Первое")])
+def test_rules_value_rule_by_type_is_the_last_one(tmp_path: Path, codes: tuple[str, str]) -> None:
+    """Двух ПКО одного типа достаточно, чтобы порядок в файле решал, какое выбрано."""
+    kind = "СправочникСсылка.Лица"
+    xml = _wrap(
+        _pko(
+            "Заказ",
+            "ДокументСсылка.Заказ",
+            "ДокументСсылка.Заказ",
+            _pks("1", "Контрагент", "Контрагент", source_type=kind),
+        )
+        + "".join(_pko(code, kind, kind) for code in codes),
+        _pvd("Заказы", "ДокументСсылка.Заказ", "Заказ"),
+    )
+    service, pid = _open(tmp_path, xml)
+    row = service.rules_trace(pid, "Заказ", property="Контрагент")["property"]["rules"]["items"][0]
+    rule = row["value_rule"]
+    assert (rule["choice"], rule["code"]) == ("by_type", codes[-1])
+    assert rule["address"] == f"ПКО «{codes[-1]}»"
+
+
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        ("А = 1;", None),
+        ('Значение = "Организации";', "обработчик выбирает значение без ПКО ("),
+        ("Значение = Найти(1);", "обработчик выбирает ПКО по типу нового значения ("),
+        ('ИмяПКО = "Заказ";', "обработчик выбирает ПКО «Заказ» ("),
+        ("ИмяПКО = Найти(1);", "обработчик выбирает ПКО, имя которого вычисляется ("),
+        (
+            'Если А Тогда ИмяПКО = "Заказ"; КонецЕсли;',
+            "в одной из веток обработчик выбирает ПКО «Заказ» (",
+        ),
+        ("Отказ = Истина;", "свойство не доходит до ПКО: "),
+    ],
+)
+def test_value_rule_names_what_handlers_change(
+    tmp_path: Path, before: str, expected: str | None
+) -> None:
+    """Строка правил не спорит с `cascades`: обработчик назван рядом с записанным выбором."""
+    extra = f"<ПередВыгрузкой>{before}</ПередВыгрузкой>"
+    prop = _pks("1", "Контрагент", "Контрагент", source_type="СправочникСсылка.Лица")
+    xml = _wrap(
+        _pko(
+            "Заказ",
+            "ДокументСсылка.Заказ",
+            "ДокументСсылка.Заказ",
+            prop.replace("</Свойство>", f"{extra}</Свойство>"),
+        )
+        + _pko("Лица", "СправочникСсылка.Лица", "СправочникСсылка.Лица"),
+        _pvd("Заказы", "ДокументСсылка.Заказ", "Заказ"),
+    )
+    service, pid = _open(tmp_path, xml)
+    answer = service.rules_trace(pid, "Заказ", property="Контрагент")
+    rule = answer["property"]["rules"]["items"][0]["value_rule"]
+    assert (rule["choice"], rule["code"]) == ("by_type", "Лица")
+    if expected is None:
+        assert "handler" not in rule
+    else:
+        assert rule["handler"].startswith(expected) and "строка 1" in rule["handler"]
+
+
+@pytest.mark.parametrize("shape", ["без типа", "составной", "из входящих"])
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        ("", None),
+        ("Отказ = Истина;", "свойство не доходит до ПКО: "),
+        ('ИмяПКО = "Лица";', "обработчик выбирает ПКО «Лица» ("),
+        ("Значение = 1;", "обработчик выбирает значение без ПКО ("),
+    ],
+)
+def test_value_rule_names_handlers_when_rules_do_not_choose(
+    tmp_path: Path, shape: str, before: str, expected: str | None
+) -> None:
+    """Что оставил обработчик, видно и тогда, когда сами правила ПКО не называют."""
+    types = {"без типа": "", "составной": "СправочникСсылка.Лица,Строка"}
+    prop = _pks("1", "Контрагент", "Контрагент", source_type=types.get(shape, "Строка"))
+    extra = f"<ПередВыгрузкой>{before}</ПередВыгрузкой>"
+    if shape == "из входящих":
+        extra += "<ПолучитьИзВходящихДанных>true</ПолучитьИзВходящихДанных>"
+    xml = _wrap(
+        _pko(
+            "Заказ",
+            "ДокументСсылка.Заказ",
+            "ДокументСсылка.Заказ",
+            prop.replace("</Свойство>", f"{extra}</Свойство>"),
+        )
+        + _pko("Лица", "СправочникСсылка.Лица", "СправочникСсылка.Лица"),
+        _pvd("Заказы", "ДокументСсылка.Заказ", "Заказ"),
+    )
+    service, pid = _open(tmp_path, xml)
+    answer = service.rules_trace(pid, "Заказ", property="Контрагент")
+    rule = answer["property"]["rules"]["items"][0]["value_rule"]
+    assert rule["choice"] == "unknown"
+    assert rule.get("handler", "").startswith(expected or "") and ("handler" in rule) is bool(
+        expected
+    )
 
 
 def test_rules_value_rule_unknown_type(tmp_path: Path) -> None:
@@ -531,7 +633,10 @@ def test_stops_dynamic_call_unchecked(tmp_path: Path) -> None:
     service, pid = _open(tmp_path, xml)
     prop = service.rules_trace(pid, "Лица", property="Номер")["property"]
     assert all(item["reason"] not in {"unreachable", "reference_only"} for item in prop["stops"])
-    assert any("динамический" in phrase for phrase in prop["unchecked"])
+    assert any(
+        "ПКО «Заказ», ПередВыгрузкой, строка 1: имя ПКО в вызове вычисляется" in phrase
+        for phrase in prop["unchecked"]
+    )
 
 
 def test_stops_node_mode_from_adjacent_registration(tmp_path: Path) -> None:
@@ -834,19 +939,32 @@ def _person(
 
 
 @pytest.mark.parametrize(
-    ("link", "person"),
+    ("link", "person", "hidden"),
     [
-        ("<ПередВыгрузкой>ВыгрузитьОбъект = Параметры.Целиком;</ПередВыгрузкой>", ""),
-        ("<ПриВыгрузке>ВыгрузитьОбъект = Истина;</ПриВыгрузке>", ""),
-        ("", "<ПередВыгрузкой>ТолькоПолучитьУзелСсылки = Ложь;</ПередВыгрузкой>"),
-        ("<ПередВыгрузкой>Выполнить(Параметры.Код);</ПередВыгрузкой>", ""),
+        (
+            "<ПередВыгрузкой>ВыгрузитьОбъект = Параметры.Целиком;</ПередВыгрузкой>",
+            "",
+            "ПередВыгрузкой, строка 1: значение вычисляется",
+        ),
+        ("<ПриВыгрузке>ВыгрузитьОбъект = Истина;</ПриВыгрузке>", "", ""),
+        ("", "<ПередВыгрузкой>ТолькоПолучитьУзелСсылки = Ложь;</ПередВыгрузкой>", ""),
+        (
+            "<ПередВыгрузкой>Выполнить(Параметры.Код);</ПередВыгрузкой>",
+            "",
+            "ПередВыгрузкой, строка 1: исполняется код, которого не видно",
+        ),
     ],
 )
-def test_stops_reference_only_not_proven(tmp_path: Path, link: str, person: str) -> None:
+def test_stops_reference_only_not_proven(
+    tmp_path: Path, link: str, person: str, hidden: str
+) -> None:
     """Обработчик может выгрузить объект целиком (БСП:12297-12304, 12406-12413, 14397)."""
     prop = _person(tmp_path, _pks("1", "Лицо", "Лицо", rule="Лица", handlers=link), person=person)
     assert prop["stops"] == []
-    assert any("не доказано" in phrase for phrase in prop["unchecked"])
+    doubts = [phrase for phrase in prop["unchecked"] if "целиком или только ссылкой" in phrase]
+    # Прочитанное «целиком» сомнений не оставляет: остальные ПКС исполняются.
+    expected = f"ПКО «Заказ» / ПКС Лицо, {hidden}"
+    assert len(doubts) == bool(hidden) and all(text.endswith(expected) for text in doubts)
 
 
 def test_stops_reference_only_literal_false_and_comment(tmp_path: Path) -> None:
@@ -858,9 +976,9 @@ def test_stops_reference_only_literal_false_and_comment(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("link", "order"),
+    ("link", "order", "place"),
     [
-        (_pks("1", "Лицо", "Лицо"), ""),
+        (_pks("1", "Лицо", "Лицо"), "", "ПКО «Заказ» / ПКС Лицо"),
         (
             _pks(
                 "1",
@@ -870,18 +988,21 @@ def test_stops_reference_only_literal_false_and_comment(tmp_path: Path) -> None:
                 handlers="<ПередВыгрузкой>Значение = Найти(1);</ПередВыгрузкой>",
             ),
             "",
+            "ПКО «Заказ» / ПКС Лицо",
         ),
         (
             _pks("1", "Номер", "Номер", source_type="Строка"),
             "<ПриВыгрузке>Выполнить(Параметры.Код);</ПриВыгрузке>",
+            "ПКО «Заказ», ПриВыгрузке",
         ),
     ],
 )
-def test_stops_unreachable_not_proven(tmp_path: Path, link: str, order: str) -> None:
+def test_stops_unreachable_not_proven(tmp_path: Path, link: str, order: str, place: str) -> None:
     """ПКО может выбрать тип фактического значения или непрозрачный код (БСП:12485-12497)."""
     prop = _person(tmp_path, link, order)
     assert prop["stops"] == []
-    assert any("недоступность не доказана" in phrase for phrase in prop["unchecked"])
+    (doubt,) = [text for text in prop["unchecked"] if "недоступность не доказана" in text]
+    assert "ПКО «Лица»" in doubt and place in doubt
 
 
 def test_stops_unreachable_proven(tmp_path: Path) -> None:
@@ -960,7 +1081,8 @@ def test_group_inside_group_gives_no_reasons(
     prop = _order(tmp_path, properties, "ИНН")
     assert len(prop["rules"]["items"]) == 1
     assert prop["stops"] == []
-    assert any("группа внутри группы" in phrase for phrase in prop["unchecked"])
+    (nested,) = [phrase for phrase in prop["unchecked"] if "группа внутри группы" in phrase]
+    assert nested.startswith("ПКО «Заказ» / ПКС Товары/Строки: ") and "загрузчик БСП" in nested
     missing = _order(tmp_path, properties, "Нет")["stops"]
     assert [item["reason"] for item in missing] == ["not_in_rules"]
 
@@ -1136,8 +1258,11 @@ def test_short_answer_keeps_the_stop_in_a_related_rule(tmp_path: Path) -> None:
     result = service.rules_trace(pid, "Заказ", property="ИНН")
     assert [row["code"] for row in result["pko"]["items"]] == ["Заказ"]
     row = result["property"]["rules"]["items"][0]
-    assert (row["pko"], row["address"]) == ("Лица", "ПКО «Лица» / ПКС ИНН")
-    assert result["property"]["stops"]
+    address = "ПКО «Лица» / ПКС ИНН"
+    assert (row["pko"], row["address"]) == ("Лица", address)
+    # Остановка корневого ПКО (`not_in_rules`) есть всегда: нужна причина именно связанного правила.
+    stops = [item for item in result["property"]["stops"] if item["address"] == address]
+    assert [(item["reason"], item["by"]) for item in stops] == [("disabled", address)]
 
 
 def test_answer_without_property_has_no_short_marks(tmp_path: Path) -> None:

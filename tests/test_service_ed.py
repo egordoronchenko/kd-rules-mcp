@@ -24,6 +24,8 @@ from kd_rules_mcp.server import error_payload
 from kd_rules_mcp.service import Kd2Service, PathMap, Settings
 from kd_rules_mcp.service.ed_views import short
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/ed"
 
 

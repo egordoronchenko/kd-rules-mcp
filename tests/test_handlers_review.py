@@ -16,6 +16,8 @@ from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.validation.call_graph import build_call_graph, call_graph, validation_evidence
 from kd_rules_mcp.validation.structure import unreachable_pko_codes
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def review_rules() -> ExchangeRules:
     """Небольшой обмен с алгоритмом, циклом, отключением и двумя ветками одного типа."""
@@ -559,8 +561,8 @@ def test_n1_property_type_lookup_uses_last_pko(
     assert isinstance(rules, ExchangeRules)
     graph = build_call_graph(rules)
     lookups = [edge for edge in graph.edges if edge.kind == "type_lookup"]
-    assert [(edge.address, edge.target, edge.whole) for edge in lookups] == [
-        ("ПКО «Владелец» / ПКС Ссылка", "Последний", False)
+    assert [(edge.address, edge.target, edge.mode.label) for edge in lookups] == [
+        ("ПКО «Владелец» / ПКС Ссылка", "Последний", "reference")
     ]
     assert "Последний" not in unreachable_pko_codes(rules, graph)
     trace = service.rules_trace(pid, "Владелец", depth=1)
@@ -596,8 +598,10 @@ def test_n3_try_except_texts_and_results(start: str, middle: str, end: str) -> N
 {end}; Запрос.УстановитьПараметр("А", 1); Х = Р[0];""")["batches"]
     assert len(batches) == 2
     for batch in batches:
-        assert batch["reason"] == "branching_text"
-        assert batch["executions"] and batch["results"]
+        # Каждое исполнение стоит сразу за своим текстом: известны оба.
+        assert batch["complete"]
+        assert batch["executions"][0]["line"] == batch["line"]
+        assert batch["results"][0]["query_index"] == 0
         assert batch["parameters"][0]["name"] == "А"
 
 
@@ -612,16 +616,19 @@ def test_n3_region_assignment_and_single_text_in_if(directive: str) -> None:
     assert batch["results"][0]["query_index"] == 1
 
 
-@pytest.mark.parametrize("prefix", ["Попытка А = 1; Исключение", "#Область Пример"])
-def test_n3_statement_boundaries_in_call_graph(prefix: str) -> None:
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [("Попытка А = Ф(); Исключение", "КонецПопытки;"), ("#Область Пример", "")],
+)
+def test_n3_statement_boundaries_in_call_graph(prefix: str, suffix: str) -> None:
     rules = review_rules()
     prop = rules.pko()[0].child("Свойства")
     assert prop is not None
-    prop.items[0].values["ПередВыгрузкой"] = f"{prefix}\nВыгрузитьОбъект = Истина;"
+    prop.items[0].values["ПередВыгрузкой"] = f"{prefix}\nВыгрузитьОбъект = Истина; {suffix}"
     rules.pvd()[0].values["ПередОбработкойПравила"] = f"""{prefix}
-ИмяПКО = ?(У, "Док", "Вызванный"); ИмяПКО = Вычисленный;"""
+ИмяПКО = ?(У, "Док", "Вызванный"); ИмяПКО = Вычисленный; {suffix}"""
     graph = build_call_graph(rules)
-    assert any(edge.target == "Спр" and edge.whole for edge in graph.edges)
+    assert any(edge.target == "Спр" and "whole" in edge.mode.variants for edge in graph.edges)
     assert {e.target for e in graph.edges if e.kind == "pko_assignment"} == {"Док", "Вызванный"}
     assert any(
         e.kind == "dynamic_call" and e.chain[-1]["target_expression"] == "Вычисленный"
@@ -643,7 +650,7 @@ def test_explicit_property_call_exports_whole_by_default(reference: bool) -> Non
         for e in build_call_graph(rules).edges
         if e.kind == "call" and e.target == "Вызванный" and "/ ПКС " in e.address
     )
-    assert edge.whole is not reference
+    assert edge.mode.whole is not reference
 
 
 def test_trace_shared_algorithm_has_only_current_callers(

@@ -27,6 +27,8 @@ from tests.data.ed.format_extension.model import OBJECT, URI, package_c
 from tests.test_service_ed_writer import build, files_at, format_package_source
 from tests.test_service_ed_writer import writer_setup as writer_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def apply_ops(service, created, operations):
     planned = service.ed_apply(created["project_id"], created["revision"], operations)

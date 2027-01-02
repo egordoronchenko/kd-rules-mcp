@@ -12,10 +12,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from kd_rules_mcp.errors import Kd2Error
-from kd_rules_mcp.kd2.bsl_text import bsl_code, code_matches, strip_comments
+from kd_rules_mcp.kd2.bsl_text import code_matches, strip_comments
 from kd_rules_mcp.kd2.lookup import RulesIndex, index_rules, rule_for
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules, rule_code
-from kd_rules_mcp.kd2.queries import assignment_expression, statement_assignment, tokens
 from kd_rules_mcp.validation.address import (
     CONVERSION_ADDRESS,
     pks_address,
@@ -26,11 +25,10 @@ from kd_rules_mcp.validation.address import (
 )
 from kd_rules_mcp.validation.call_graph import (
     _ALGORITHM,
-    _ALGORITHM_EXECUTE,
-    _EXECUTE_OPAQUE,
     CallGraph,
+    source_types,
 )
-from kd_rules_mcp.validation.handlers import EVENT_AREAS
+from kd_rules_mcp.validation.handlers import handler_events
 from kd_rules_mcp.validation.mentions import IDENT, LITERAL, WORD, fragment, iter_texts, leaf_spans
 from kd_rules_mcp.validation.pks_export import (
     NESTED_GROUP,
@@ -38,7 +36,7 @@ from kd_rules_mcp.validation.pks_export import (
     nested_groups,
     parameter_name,
 )
-from kd_rules_mcp.validation.structure import mode_pko_codes
+from kd_rules_mcp.validation.structure import mode_pko_codes, refused_message
 
 _SOURCE = "Источник"
 _TARGET = "Приемник"
@@ -51,7 +49,6 @@ _EVIDENCE_TYPE = ["БСП:12436-12458", "БСП:12464-12495"]
 _EVIDENCE_PARAM = ["БСП:12064-12074"]
 _EVIDENCE_UNREACHABLE = ["БСП:333-343", "БСП:6833-6855", "БСП:12485-12497"]
 _NAME_LIST = re.compile(rf'"\s*[{IDENT}]+(?:\s*,\s*[{IDENT}]+)*\s*"')
-_FLAGS = frozenset({"выгрузитьобъект", "толькополучитьузелссылки", "значение"})
 _SELECT = re.compile(rf"(?<![{IDENT}])ВЫБРАТЬ(?![{IDENT}])", re.IGNORECASE)
 
 
@@ -93,6 +90,7 @@ def trace_property(
     branches: Sequence[Mapping[str, Any]],
     unreachable: set[str],
     ref_only: set[str],
+    unproven: Mapping[str, str],
     found: bool,
     depth_limited: bool,
     registration: Sequence[RegistrationRules],
@@ -112,7 +110,7 @@ def trace_property(
             side = _match_side(node, ancestors, leaf, table)
             if side is None:
                 continue
-            row = _rule_row(traced_pko, path, node, ancestors, side, graph.index, index)
+            row = _rule_row(traced_pko, path, node, ancestors, side, graph, index)
             row["_file"] = file_index
             rows.append(row)
             if row.get("value_rule", {}).get("choice") == "unknown":
@@ -141,6 +139,7 @@ def trace_property(
         ordered,
         unreachable,
         ref_only,
+        unproven,
         found,
         graph,
         registration,
@@ -248,36 +247,14 @@ def _disabled_by(
     return None
 
 
-def _handler_events(node: Node) -> list[str]:
-    kind = node.kind.name
-    found: list[str] = []
-    for (found_kind, event), _area in EVENT_AREAS.items():
-        if found_kind != kind:
-            continue
-        text = node.values.get(event, "")
-        if isinstance(text, str) and strip_comments(text).strip():
-            found.append(event)
-    return found
-
-
 def _has_handler(node: Node, event: str) -> bool:
     text = node.values.get(event, "")
     return isinstance(text, str) and bool(strip_comments(text).strip())
 
 
-def _source_types(node: Node) -> list[str]:
-    source = node.child(_SOURCE)
-    if source is None:
-        return []
-    raw = str(source.attrs.get("Тип", "")).strip()
-    if not raw:
-        return []
-    return [part.strip() for part in raw.split(",") if part.strip()]
-
-
 def _value_rule(node: Node, index: RulesIndex) -> dict[str, Any]:
     code = rule_code(node.get("КодПравилаКонвертации")).strip()
-    types = _source_types(node)
+    types = source_types(node)
     kind = export_kind(node)
     if kind == "identifier":
         # UUID источника пишется до чтения кода правила (БСП:12253-12267, 12281).
@@ -328,11 +305,11 @@ def _rule_row(
     node: Node,
     ancestors: Sequence[tuple[str, Node]],
     side: str,
-    rules_index: Mapping[str, tuple[Node, bool]],
+    graph: CallGraph,
     index: RulesIndex,
 ) -> dict[str, Any]:
     address = pks_address(traced.node.code, path)
-    disabled = rules_index.get(address, (node, False))[1]
+    disabled = graph.index.get(address, (node, False))[1]
     group = pks_address(traced.node.code, ancestors[-1][0]) if ancestors else None
     parameter = parameter_name(node)
     row: dict[str, Any] = {
@@ -348,13 +325,16 @@ def _rule_row(
         "required": node.attrs.get("Обязательное") is True,
         "disabled": disabled,
         "disabled_by": _disabled_by(traced.node.code, path, node, ancestors) if disabled else None,
-        "handlers": _handler_events(node),
+        "handlers": handler_events(node),
         "_file": path,
     }
     if parameter:
         row["parameter"] = parameter
     if not node.is_group:
         row["value_rule"] = _value_rule(node, index)
+        # Поля выше — что записано в правилах; вызовет исполнитель то, что оставят обработчики.
+        if other := graph.flow.other_choice(node, row["value_rule"]["choice"]):
+            row["value_rule"]["handler"] = other
     return row
 
 
@@ -370,76 +350,6 @@ def _handler_builds_node(node: Node) -> bool:
     return _has_handler(node, "ПриВыгрузке") or _has_handler(node, "ПослеВыгрузки")
 
 
-@dataclass(frozen=True, slots=True)
-class _Doubts:
-    """Почему статический вывод не доказан; пустая строка — доказан."""
-
-    everywhere: str
-    by_pko: Mapping[str, str]
-    unreachable: str
-
-
-def _doubts(rules: ExchangeRules, graph: CallGraph) -> _Doubts:
-    """Код, который может выгрузить ПКО целиком или выбрать его при исполнении."""
-    everywhere = ""
-    by_pko: dict[str, str] = {}
-    unreachable = ""
-    if any(edge.kind == "dynamic_call" for edge in graph.edges):
-        everywhere = "в правилах есть динамический вызов"
-    for handler, _location in graph.sources.values():
-        node, disabled = graph.index.get(handler.address, (rules.root, False))
-        if disabled:
-            continue
-        place = f"{handler.address}, {handler.event}"
-        masked = _ALGORITHM_EXECUTE.sub("", bsl_code(handler.text))
-        if _EXECUTE_OPAQUE.search(masked) and not _only_literals(handler.text):
-            everywhere = everywhere or f"код собирается при исполнении ({place})"
-        items = tokens(handler.text)
-        for position, token in enumerate(items):
-            name = token.value.casefold()
-            if token.string or name not in _FLAGS:
-                continue
-            if not statement_assignment(items, position):
-                continue
-            value = assignment_expression(handler.text, items, position + 1).strip().casefold()
-            if name == "значение":
-                if handler.file_prefix == "Алгоритм" or (
-                    node.kind.name == "pks"
-                    and not rule_code(node.get("КодПравилаКонвертации")).strip()
-                ):
-                    unreachable = unreachable or f"значение свойства задаёт обработчик ({place})"
-            elif name == "выгрузитьобъект":
-                # Литерал в ПередВыгрузкой учтён графом; остальное меняет режим (БСП:12297-12304,
-                # БСП:12406-12413).
-                known = handler.event == "ПередВыгрузкой" and value == "истина"
-                if value != "ложь" and not known:
-                    everywhere = everywhere or f"ВыгрузитьОбъект задаёт обработчик ({place})"
-            elif value != "истина":
-                # Параметр обработчика ПКО возвращается исполнителю (БСП:14397, БСП:843).
-                text = f"ТолькоПолучитьУзелСсылки меняет обработчик ({place})"
-                if handler.file_prefix == "ПКО":
-                    by_pko.setdefault(rule_code(node.get("Код")).casefold(), text)
-                else:
-                    everywhere = everywhere or text
-    if not unreachable:
-        for address, (node, disabled) in graph.index.items():
-            if not disabled and node.kind.name == "pks" and _untyped(node):
-                # ПКО выбирает тип фактического значения (БСП:12485-12497).
-                unreachable = f"у свойства нет ни кода правила, ни типа ({address})"
-                break
-    return _Doubts(everywhere, by_pko, everywhere or unreachable)
-
-
-def _only_literals(text: str) -> bool:
-    """`Выполнить("…")` граф читает сам; остальные вызовы без алгоритма — неизвестный код."""
-    code = strip_comments(text)
-    return _EXECUTE_OPAQUE.search(_ALGORITHM_EXECUTE.sub("", code)) is None
-
-
-def _untyped(node: Node) -> bool:
-    return not rule_code(node.get("КодПравилаКонвертации")).strip() and not _source_types(node)
-
-
 def _code_in(code: str, codes: set[str]) -> bool:
     wanted = rule_code(code)
     folded = {item.casefold() for item in codes}
@@ -453,6 +363,7 @@ def _collect_stops(
     traced: Sequence[TracedPko],
     unreachable: set[str],
     ref_only: set[str],
+    unproven: Mapping[str, str],
     found: bool,
     graph: CallGraph,
     registration: Sequence[RegistrationRules],
@@ -460,7 +371,6 @@ def _collect_stops(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     stops: list[dict[str, Any]] = []
     extra: list[str] = []
-    doubts = _doubts(rules, graph)
     mode_codes: set[str] = set()
     for document in registration:
         # Режим узла может выгрузить объект целиком; значение на узле из правил не видно.
@@ -522,10 +432,10 @@ def _collect_stops(
         if pko is None:
             continue
         if _code_in(pko.node.code, unreachable):
-            if doubts.unreachable:
+            refused = graph.refused.get(pko_code.strip().casefold())
+            if doubt := graph.unreachable_doubt(pko_code):
                 extra.append(
-                    f"ПКО «{pko.code}» явно не вызывается, но недоступность не доказана: "
-                    f"{doubts.unreachable}"
+                    f"ПКО «{pko.code}» явно не вызывается, но недоступность не доказана: {doubt}"
                 )
                 continue
             if pko_code.casefold() in unreachable_seen:
@@ -535,21 +445,23 @@ def _collect_stops(
                 {
                     "reason": "unreachable",
                     "address": pko.address,
-                    "message": f"ПКО «{pko.code}» не вызывается ни из ПВД, ни из ПКС",
+                    "message": f"ПКО «{pko.code}» не вызывается ни из ПВД, ни из ПКС"
+                    if refused is None
+                    else refused_message(pko.code, refused),
                     "evidence": list(_EVIDENCE_UNREACHABLE),
                 }
             )
             continue
+        hidden = unproven.get(rule_code(pko.node.code))
+        if hidden is not None:
+            extra.append(
+                f"ПКО «{pko.code}»: не видно, уходит объект целиком или только ссылкой, — {hidden}"
+            )
         if _code_in(pko.node.code, ref_only):
-            doubt = doubts.everywhere or doubts.by_pko.get(pko.node.code.casefold(), "")
             if _is_search_property(row):
                 extra.append(
                     f"ПКО «{pko.code}» по этому свойству только ищут объект: у найденного "
                     "реквизит не меняется"
-                )
-            elif doubt:
-                extra.append(
-                    f"ПКО «{pko.code}» похоже на выгрузку только ссылкой, но не доказано: {doubt}"
                 )
             elif _code_in(pko.node.code, mode_codes):
                 extra.append(
@@ -667,7 +579,7 @@ def _collect_stops(
 
 def _unchecked(extra: Sequence[str], depth_limited: bool) -> list[str]:
     phrases = [
-        "Условия и присваивания в обработчиках не проверялись",
+        "Выполнится ли условие в обработчике и что вернёт вычисленное значение, не проверялось",
         "Регистрация и отбор ПВД не проверялись",
         "Данные и настройки узла не проверялись",
         "Именованные запросы и имена, собранные в коде из частей, не просматривались",

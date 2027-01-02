@@ -15,6 +15,8 @@ from kd_rules_mcp.ed.reader import read_manager_text
 from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.validation.ed_kd3 import CHECK, validate_kd3_loader
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 LAYERS = Path(__file__).parent / "data" / "ed" / "layers"
 LAYER_MODULE = "CommonModules/МенеджерДемо/Ext/Module.bsl"
 
@@ -359,7 +361,10 @@ def test_long_code_in_region_keeps_direction_but_loses_name() -> None:
     item = _item(text, LONG)
     assert item.loader == frozenset({"send"}) and item.lost == frozenset()
     assert item.lost_routines == (f"ДобавитьПКО_{LONG}", f"ПКО_{LONG}_ПриОтправкеДанных")
-    assert "направление прежнее" in _report(text).issues[0].message
+    message = _report(text).issues[0].message
+    assert "направление прежнее" in message and "не будет выгружено" not in message
+    assert f"запомнит «{LONG[:50]}»" in message and "не найдёт" in message
+    assert "обработчики" in message
 
 
 def test_equal_cut_codes_are_unknown() -> None:
@@ -639,7 +644,10 @@ def test_repeated_prefix_in_code_loses_rule() -> None:
         "ДобавитьПКО_ДобавитьПКО_А",
         "ПКО_ДобавитьПКО_А_ПриКонвертацииДанныхXDTO",
     }
-    assert "содержит «ДобавитьПКО_»" in _report(text).issues[0].message
+    message = _report(text).issues[0].message
+    assert "содержит «ДобавитьПКО_»" in message
+    assert "не будет выгружено" in message and "запомнит «А»" in message
+    assert "не найдёт" in message and "обработчики" in message
 
 
 @pytest.mark.parametrize(
@@ -647,6 +655,7 @@ def test_repeated_prefix_in_code_loses_rule() -> None:
     [
         ("А_ПриОтправкеДанных", "витьПКО_А", "«_ПриОтправкеДанных»"),
         ("ПриОтправкеДанныхА", "витьПКОА", "«_ПриОтправкеДанных»"),
+        ("А_ПередЗаписьюПолученныхДанных", "витьПКО_А", "«_ПередЗаписьюПолученныхДанных»"),
         ("А_ВыборкаДанных", "витьПКО_А_ВыборкаДанных", "«_ВыборкаДанных»"),
         ("ДобавитьПОД_А", None, "не появится"),
     ],
@@ -661,7 +670,9 @@ def test_service_part_in_code_loses_rule(code: str, stored: str | None, why: str
         f"ДобавитьПКО_{code}",
         f"ПКО_{code}_ПриКонвертацииДанныхXDTO",
     }
-    assert why in _report(text).issues[0].message
+    message = _report(text).issues[0].message
+    assert why in message and "не будет выгружено" in message
+    assert stored is None or f"запомнит «{stored}»" in message
 
 
 def test_event_word_without_underscore_is_ordinary_code() -> None:

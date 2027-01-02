@@ -23,6 +23,8 @@ from kd_rules_mcp.service import ed_routes as routes_service
 from kd_rules_mcp.validation.ed_routes import SchemaUnavailable
 from tests import session_inputs
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data" / "ed" / "routes"
 GRAMMAR = DATA / "grammar"
 MANAGER = Path(__file__).parent / "data" / "ed" / "manager_v2.bsl"

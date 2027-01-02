@@ -20,6 +20,8 @@ from kd_rules_mcp.validation.ed_trace import trace
 from tests import session_inputs
 from tests.test_ed_profile import BASE, DATA, document
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 SEND = BASE.replace(
     '    ПравилоОбработки.Имя = "Тест";',
     '    ПравилоОбработки.Имя = "Тест";\n'

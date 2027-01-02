@@ -14,6 +14,8 @@ from kd_rules_mcp.errors import (
 )
 from kd_rules_mcp.service import Kd2Service, PathMap, Settings
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 _MISSING_ALGORITHM = "Выполнить(Алгоритмы.НетТакого);"
 
@@ -114,7 +116,7 @@ def test_missing_file_inside_workspace_is_not_found(tmp_path: Path) -> None:
     # Абсолютный путь своей платформы: на Linux путь Windows без сопоставления папок
     # серверу не виден вовсе
     outside = Path(tmp_path.anchor) / "kd2-rules-missing" / "no.xml"
-    with pytest.raises(Kd2Error, match="не входит в подключённые папки"):
+    with pytest.raises(Kd2Error, match="вне подключённых папок"):
         service.rules_open(str(outside))
 
 
@@ -224,10 +226,10 @@ def test_rules_save_remembered_structure(tmp_path: Path) -> None:
         project, "small", None, None, "structure.pko_source", 0, 20
     )
     assert with_structure["issues"]["items"][0]["check"] == "structure.pko_source"
-    assert service.workspace.get(project).validation_inputs == ("small", None, None)
+    assert service.workspace.get(project).validation_inputs == ("small", None, None, None)
     with pytest.raises(ValueError, match="Допустимые"):
         service.rules_validate(project, "other", None, "fatal", None, 0, 20)
-    assert service.workspace.get(project).validation_inputs == ("small", None, None)
+    assert service.workspace.get(project).validation_inputs == ("small", None, None, None)
 
     with pytest.raises(RulesSaveErrorsError) as caught:
         service.rules_save(project, "blocked.xml", False)
@@ -246,6 +248,7 @@ def test_rules_save_remembered_structure(tmp_path: Path) -> None:
         "source_structure": "small",
         "target_structure": None,
         "exchange_project_id": None,
+        "exchange_plan": None,
     }
     restored = Kd2Service(service.settings)
     with pytest.raises(RulesSaveErrorsError) as after_restart:
@@ -301,7 +304,7 @@ def test_rules_save_explicit_structure_overrides_remembered(tmp_path: Path) -> N
     assert "structure.pko_target" in checks
     assert "structure.pko_source" not in checks
     assert not (service.workspace.root / "explicit.xml").is_file()
-    assert service.workspace.get(project).validation_inputs == ("left", None, None)
+    assert service.workspace.get(project).validation_inputs == ("left", None, None, None)
 
 
 def test_rules_save_explicit_unknown_structure(tmp_path: Path) -> None:
@@ -313,7 +316,7 @@ def test_rules_save_explicit_unknown_structure(tmp_path: Path) -> None:
     with pytest.raises(StructureNotFoundError):
         service.rules_save(project, "missing.xml", False, source_structure="no-such")
     assert not (service.workspace.root / "missing.xml").is_file()
-    assert service.workspace.get(project).validation_inputs == ("left", None, None)
+    assert service.workspace.get(project).validation_inputs == ("left", None, None, None)
 
 
 def test_rules_save_dropped_structure(tmp_path: Path) -> None:

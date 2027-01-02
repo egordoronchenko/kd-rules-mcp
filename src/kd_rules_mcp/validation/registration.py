@@ -25,9 +25,10 @@
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from kd_rules_mcp.kd2.bsl_text import bsl_code, statement_start, string_end, strip_comments
+from kd_rules_mcp.kd2.bsl_flow import Site, Span
+from kd_rules_mcp.kd2.bsl_text import string_end
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules
 from kd_rules_mcp.structures.queries import (
     exchange_plan_autoregistration,
@@ -35,7 +36,16 @@ from kd_rules_mcp.structures.queries import (
 )
 from kd_rules_mcp.structures.xmldump import KINDS
 from kd_rules_mcp.validation.address import pro_loaded, rule_address
-from kd_rules_mcp.validation.exchange_plan import _assign_rhs, _bsl_string, _is_bare_name
+from kd_rules_mcp.validation.exchange_plan import _is_bare_name
+from kd_rules_mcp.validation.handler_flow import (
+    COMPUTED,
+    UNDEFINED,
+    HandlerFlow,
+    State,
+    Value,
+    Variables,
+    by_place,
+)
 from kd_rules_mcp.validation.report import ValidationReport
 
 # Вид метаданных → префикс имени типа КД (`Документ` → `ДокументСсылка.`).
@@ -70,6 +80,7 @@ _NO_OBJECT_SETTINGS = "объект настройки менеджера рег
 _NO_EXCHANGE_RULES = "проект правил обмена не передан"
 QUERY_PARAMETERS = "registration.query_parameter_binding"
 _QUERY_HANDLERS = ("ПриОбработке", "ПриОбработкеДополнительный")
+_PARAMETERS = "параметрызапроса"
 # Текст подставляется до `УстановитьПараметр` (ОбменДаннымиСобытия:2198-2213).
 _SUBSTITUTED_PARAMETER = "УсловиеОтбораПоРеквизитуФлагу"
 _PARAMETER_PREFIX = "СвойствоОбъекта_"
@@ -458,7 +469,7 @@ def _check_no_pvd(
     авторегистрации и без ПРО не регистрируется вовсе (так в составе типовых планов стоят
     объекты, которые эта сторона только получает) — зависать нечему.
     """
-    covered = _enabled_pvd_types(exchange)
+    covered = enabled_pvd_types(exchange)
     with_rule = {
         str(rule.get("ОбъектНастройки")).strip() for rule in rules.rules() if pro_loaded(rule)
     }
@@ -480,7 +491,7 @@ def _check_no_pvd(
         )
 
 
-def _enabled_pvd_types(rules: ExchangeRules) -> set[str]:
+def enabled_pvd_types(rules: ExchangeRules) -> set[str]:
     """Типы `ОбъектВыборки` включённых ПВД. Пустой объект выборки тип не покрывает."""
     covered: set[str] = set()
     for rule in rules.pvd():
@@ -671,61 +682,102 @@ def _is_reference(type_name: str) -> bool:
     return bool(dot) and head.endswith("Ссылка")
 
 
+class _QueryVariables(Variables):
+    """Текст запроса ПРО и ключи `ПараметрыЗапроса`: структура меняется и методами."""
+
+    def simple(self, state: State, site: Site, span: Span) -> tuple[set[State], set[State]]:
+        items = site.code.words(span)
+        name = items[0].value.casefold()
+        if items[-1].value.casefold() == _PARAMETERS and items[-2:-1] and items[-2].value == "=":
+            # `П = ПараметрыЗапроса;` — ключи меняют и под другим именем.
+            hidden = Value("unread", "структура доступна под другим именем", site.place(span))
+            return {(state[0], hidden)}, {state}
+        if name != _PARAMETERS or len(items) < 2:
+            return super().simple(state, site, span)
+        text = site.code.text
+        place = site.place(span)
+        query, keys = state
+        if items[1].value == "=":
+            found = _structure_keys(text, items[1].end)
+            written = _keys_value(found) if found is not None else COMPUTED
+        elif items[1].value == ".":
+            call = _read_call(text, items[1].start)
+            written = _edited_keys(keys, call) if call is not None else COMPUTED
+        else:
+            written = COMPUTED
+        after = (query, replace(written, place=place))
+        return {after}, {state, after}
+
+
+def _keys_value(keys: set[str]) -> Value:
+    return Value("given", "\n".join(sorted(keys)))
+
+
+def _edited_keys(keys: Value, call: tuple[str, str | None, int]) -> Value:
+    """Ключи после `Вставить`, `Удалить`, `Очистить`; иной метод или ключ не литерал — не видно."""
+    method, argument, _end = call
+    if method in ("очистить", "clear"):
+        return _keys_value(set())
+    if not keys.known or argument is None:
+        return COMPUTED
+    known = set(keys.text.split("\n")) - {""}
+    if method in ("вставить", "insert"):
+        return _keys_value(known | {argument})
+    if method in ("удалить", "delete"):
+        return _keys_value(known - {argument})
+    return COMPUTED
+
+
 def _check_query_parameters(report: ValidationReport, rules: RegistrationRules, rule: Node) -> None:
     """Собственный литеральный запрос ПРО ссылается на параметр, который исполнитель не задаёт.
 
-    Проверяется только одно присваивание `ТекстЗапроса` строковым литералом.
-    Текст, собранный кодом, `Выполнить` и вызов алгоритма — пропуск: тела в правилах
-    регистрации нет.
+    Текст и ключи берутся на выходе из обработчика по всем путям: параметр не задан ни на одном
+    пути с этим текстом — замечание, на части путей — пропуск. Текст, собранный кодом, и вызов
+    алгоритма — пропуск: тела алгоритмов в правилах регистрации нет.
     """
+    flow = HandlerFlow({})
+    plan = rules.exchange_plan.strip()
+    system = f"{plan}ЭтотУзел" if plan else ""
+    address = rule_address(rule)
     for event in _QUERY_HANDLERS:
         text = str(rule.get(event))
-        if not text.strip():
-            continue
-        cleaned = strip_comments(text)
-        address = rule_address(rule)
-        code = bsl_code(text)
-        if _EXECUTE.search(code) or _ALGORITHM_REF.search(code):
+        names = ("текстзапроса", _PARAMETERS)
+        states = flow.event(
+            text,
+            event,
+            names,
+            [(UNDEFINED, _keys_value(_filter_keys(rule)))],
+            _QueryVariables(names),
+        )
+        bound: dict[str, set[bool | None]] = {}
+        hidden = ""
+        for query, keys in by_place(states):
+            if query.kind == "undefined":
+                continue
+            if query.kind != "text":
+                hidden = hidden or query.why()
+                continue
+            known = set(keys.text.split("\n")) if keys.known else None
+            for name in _query_parameter_names(query.text):
+                done = _parameter_is_bound(name, system, known)
+                if not done and keys.known is False and name.startswith(_PARAMETER_PREFIX):
+                    bound.setdefault(name, set()).add(None)
+                else:
+                    bound.setdefault(name, set()).add(done)
+        if hidden:
             report.skip(
                 QUERY_PARAMETERS,
-                f"{address}: «{event}» собирает запрос кодом — параметры не сверяются",
+                f"{address}: «{event}» собирает запрос кодом — параметры не сверяются ({hidden})",
             )
-            continue
-        literals = _assign_rhs(cleaned, "ТекстЗапроса")
-        if not literals:
-            continue
-        if len(literals) != 1:
+        unbound = [name for name, answers in bound.items() if answers == {False}]
+        unseen = [name for name, answers in bound.items() if len(answers) > 1 or None in answers]
+        if unseen:
             report.skip(
                 QUERY_PARAMETERS,
-                f"{address}: «{event}» задаёт «ТекстЗапроса» несколько раз — "
-                "не видно, какой текст исполнится",
+                f"{address}: «{event}» задаёт ключи «ПараметрыЗапроса» не на всех путях или кодом "
+                f"— не видно, заданы ли {', '.join(f'«{name}»' for name in unseen)}",
             )
-            continue
-        query = _bsl_string(literals[0])
-        if query is None:
-            report.skip(
-                QUERY_PARAMETERS,
-                f"{address}: «{event}» собирает «ТекстЗапроса» кодом — параметры не сверяются",
-            )
-            continue
-        keys = _bound_keys(cleaned, _filter_keys(rule))
-        plan = rules.exchange_plan.strip()
-        system = f"{plan}ЭтотУзел" if plan else ""
-        missing = [
-            name
-            for name in _query_parameter_names(query)
-            if not _parameter_is_bound(name, system, keys)
-        ]
-        unbound = [
-            name for name in missing if keys is not None or not name.startswith(_PARAMETER_PREFIX)
-        ]
         if not unbound:
-            if missing:
-                report.skip(
-                    QUERY_PARAMETERS,
-                    f"{address}: «{event}» меняет «ПараметрыЗапроса» кодом — "
-                    "не видно, какие ключи с префиксом «СвойствоОбъекта_» заданы",
-                )
             continue
         shown = ", ".join(f"«{name}»" for name in unbound)
         report.warning(
@@ -806,52 +858,6 @@ def _filter_keys(rule: Node) -> set[str]:
         prop = str(item.get("СвойствоОбъекта")).strip()
         if prop:
             keys.add(prop.replace(".", "_"))
-    return keys
-
-
-def _bound_keys(code: str, initial: set[str]) -> set[str] | None:
-    """Ключи после литеральных правок `ПараметрыЗапроса`. `None` — правка непрозрачна."""
-    keys = set(initial)
-    folded_name = "параметрызапроса"
-    size = len(folded_name)
-    lower = code.casefold()
-    index = 0
-    length = len(code)
-    while index < length:
-        if code[index] == '"':
-            index = string_end(code, index)
-            continue
-        if lower.startswith(folded_name, index) and _is_bare_name(code, index, size):
-            cursor = index + size
-            while cursor < length and code[cursor] in " \t\r\n":
-                cursor += 1
-            if cursor < length and code[cursor] == "=" and not statement_start(code, index):
-                # Сравнение в условии: параметры запроса не меняются.
-                index = cursor + 1
-                continue
-            if cursor < length and code[cursor] == "=":
-                replaced = _structure_keys(code, cursor + 1)
-                if replaced is None:
-                    return None
-                keys = replaced
-                index = cursor + 1
-                continue
-            if code.startswith(".", cursor) or (cursor < length and code[cursor] == "."):
-                call = _read_call(code, cursor)
-                if call is None:
-                    return None
-                name, argument, next_index = call
-                if name == "очистить":
-                    keys = set()
-                elif name == "вставить" and argument is not None:
-                    keys.add(argument)
-                elif name == "удалить" and argument is not None:
-                    keys.discard(argument)
-                else:
-                    return None
-                index = next_index
-                continue
-        index += 1
     return keys
 
 

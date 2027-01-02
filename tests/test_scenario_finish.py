@@ -3,17 +3,18 @@
 import itertools
 import json
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kd_rules_mcp.errors import LiveTransportError, WorkspacePathError
+from kd_rules_mcp.errors import Kd2Error, LiveTransportError
 from kd_rules_mcp.live.scenario import render, with_approval
 from kd_rules_mcp.scenario import exit_code
 from tests.scenario_base import Base, Stand, _number, row
 from tests.scenario_data import REF, new, reuse
 from tests.test_live_tools import setup  # noqa: F401 — фикстура
+
+pytestmark = pytest.mark.usefixtures("connected_inputs")
 
 FOREIGN = "a9e10001-0000-4000-8000-0000000000aa"
 FINISHES = ("restore", "keep", "mark_deleted")
@@ -464,16 +465,14 @@ def test_temporary_file_left_is_named(stand: Stand, finish: str, broken: bool) -
 
 @pytest.mark.parametrize("name", ["outside.scenario.json", "missing.scenario.json"])
 def test_scenario_outside_connected_folders_is_refused(
-    stand: Stand, tmp_path: Path, name: str
+    stand: Stand, tmp_path_factory: pytest.TempPathFactory, name: str
 ) -> None:
     """Чужая папка: отказ до чтения файла и до баз, есть там файл или нет."""
-    outside = tmp_path / "outside.scenario.json"
+    outside = tmp_path_factory.mktemp("other") / "outside.scenario.json"
     outside.write_bytes(render(with_approval(reuse(), "2027-01-01")))
-    assert not stand.service._inside_connected(outside)
-    with pytest.raises(Exception, match=r"не входит|вне рабочей папки") as caught:
+    with pytest.raises(Exception, match="вне подключ"):
         stand.service.live_scenario_run(str(outside.with_name(name)))
-    assert name.startswith("missing") or isinstance(caught.value, WorkspacePathError)
-    with pytest.raises(WorkspacePathError):
+    with pytest.raises(Kd2Error, match="вне подключ"):
         stand.service.live_scenario_run("../../outside.scenario.json")
     assert not stand.calls
 

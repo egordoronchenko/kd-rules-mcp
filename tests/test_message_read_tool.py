@@ -27,6 +27,8 @@ from tests.exchange_message import (
 )
 from tests.test_rules_trace_property import _pko, _pks, _wrap
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 A, B, C = uid(1), uid(2), uid(3)
 
 

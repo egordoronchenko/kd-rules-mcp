@@ -47,11 +47,12 @@ from kd_rules_mcp.kd2.bsl_text import (
     code_matches,
     in_literal,
     statement_start,
-    string_end,
     strip_comments,
 )
 from kd_rules_mcp.kd2.model import ExchangeRules, Node
 from kd_rules_mcp.validation.address import rule_address, side_name
+from kd_rules_mcp.validation.call_graph import _algorithms
+from kd_rules_mcp.validation.handler_flow import HandlerFlow, Value, by_place, live_code
 from kd_rules_mcp.validation.pks_export import export_kind, sent_parameter
 from kd_rules_mcp.validation.report import ValidationReport
 
@@ -115,7 +116,7 @@ def _passed_parameters(pko: Node) -> dict[str, bool]:
         name = sent_parameter(item)
         if name:
             key = name.casefold()
-            passed[key] = passed.get(key, False) or _is_search(item)
+            passed[key] = passed.get(key, False) or is_search(item)
     return passed
 
 
@@ -180,13 +181,18 @@ def check_search_objects(
     if target is None:
         report.skip(GROUP_FLAG, _NO_STRUCTURE)
         report.skip(OWNER_KEY, _NO_STRUCTURE)
+    flow = HandlerFlow(_algorithms(rules))
     for pko in rules.pko():
-        _check_pko(report, pko, receivers, target is not None)
+        _check_pko(report, pko, receivers, target is not None, flow)
     return report
 
 
 def _check_pko(
-    report: ValidationReport, pko: Node, receivers: dict[str, _Receiver] | None, has_target: bool
+    report: ValidationReport,
+    pko: Node,
+    receivers: dict[str, _Receiver] | None,
+    has_target: bool,
+    flow: HandlerFlow,
 ) -> None:
     address = rule_address(pko)
     receiver = str(pko.get("Приемник")).strip()
@@ -195,7 +201,7 @@ def _check_pko(
     handler = _handler_text(pko)
     flagged = _flagged_search(pko)
     fields = _field_names(pko)
-    by_fields = (not sync) or continue_search
+    by_fields = searches_by_fields(pko)
 
     if _creates_reference(receiver) and not sync and not flagged and not handler:
         report.warning(
@@ -216,7 +222,7 @@ def _check_pko(
     # При синхронизации без продолжения обработчик не выполняется (БСП:8856–8860,
     # БСП:8884–8888): строка имён не разбирается, отдельное замечание — unreachable.
     if handler and not (sync and not continue_search):
-        _check_names(report, address, handler, fields)
+        _check_names(report, address, handler, fields, flow)
     if handler and sync and not continue_search:
         report.warning(
             UNREACHABLE_HANDLER,
@@ -288,21 +294,26 @@ def _check_structure(
         )
 
 
-def _check_names(report: ValidationReport, address: str, handler: str, fields: set[str]) -> None:
+def _check_names(
+    report: ValidationReport, address: str, handler: str, fields: set[str], flow: HandlerFlow
+) -> None:
+    """Имена, которые останутся в строке поиска к выходу из обработчика: её читают после него."""
     if not handler:
         return
     unknown: list[str] = []
     seen: set[str] = set()
     none_left = False
-    opaque = False
+    opaque = ""
     # Поиск идёт после обработчика (БСП:8959, БСП:8981): имя, записанное в `СвойстваПоиска`,
     # к этому моменту уже ключ соответствия и из строки не выпадает (БСП:8565–8574).
     known = fields | _written_search_names(handler)
-    for literal in _search_string_assignments(handler):
-        if literal is None:
-            opaque = True
+    # Строка до обработчика пуста — поиск по всем свойствам (БСП:8559–8561), это не пропуск.
+    states = flow.chain([(handler, _HANDLER)], {_SEARCH_STRING: Value("text", "")})
+    for value in dict.fromkeys(value for (value,) in by_place(states)):
+        if value.kind != "text":
+            opaque = opaque or value.why()
             continue
-        names = _split_names(literal)
+        names = _split_names(value.text)
         business = [name for name in names if name.casefold() not in _SYSTEM_NAMES]
         missed = [name for name in business if name.casefold() not in known]
         for name in missed:
@@ -333,8 +344,13 @@ def _check_names(report: ValidationReport, address: str, handler: str, fields: s
         report.skip(
             NAME_NOT_SEARCH_PROP,
             f"{address}: строка имён свойств поиска собрана кодом, а не литералом — "
-            "нельзя проверить, какие имена попадут в условие",
+            f"нельзя проверить, какие имена попадут в условие ({opaque})",
         )
+
+
+def searches_by_fields(pko: Node) -> bool:
+    """Ищет ли приёмник по полям: синхронизации по идентификатору нет или поиск продолжается."""
+    return not _flag(pko, _SYNC) or _flag(pko, _CONTINUE)
 
 
 def _creates_reference(type_name: str) -> bool:
@@ -356,7 +372,7 @@ def _only_group(fields: set[str]) -> bool:
 
 def _flagged_search(pko: Node) -> bool:
     """Есть включённое ПКС верхнего уровня с «Поиск» или «Обязательное»."""
-    return any(_is_search(item) for item in _top_properties(pko))
+    return any(is_search(item) for item in _top_properties(pko))
 
 
 def _field_names(pko: Node) -> set[str]:
@@ -368,7 +384,7 @@ def _field_names(pko: Node) -> set[str]:
     """
     names: set[str] = set()
     for item in _top_properties(pko):
-        if not _is_search(item) or export_kind(item) != "field":
+        if not is_search(item) or export_kind(item) != "field":
             continue
         receiver = side_name(item, "Приемник")
         if receiver:
@@ -387,7 +403,7 @@ def _top_properties(pko: Node) -> list[Node]:
     ]
 
 
-def _is_search(item: Node) -> bool:
+def is_search(item: Node) -> bool:
     return item.attrs.get("Поиск") is True or item.attrs.get("Обязательное") is True
 
 
@@ -435,90 +451,6 @@ def _attrs(raw: str) -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
-def _search_string_assignments(text: str) -> list[str | None]:
-    """Литералы `СтрокаИменСвойствПоиска`: текст без кавычек либо `None`, если собрано кодом.
-
-    Пустая строка — отдельный случай: поиск по всем свойствам (БСП:8559–8561), это не пропуск.
-    Сравнение в `Если` присваиванием не считается. Комментарии `//` отброшены.
-    """
-    cleaned = strip_comments(text)
-    found: list[str | None] = []
-    length = len(cleaned)
-    lower = cleaned.casefold()
-    index = 0
-    while index < length:
-        if cleaned[index] == '"':
-            index = string_end(cleaned, index)
-            continue
-        if lower.startswith(_SEARCH_STRING, index) and _is_identifier(cleaned, index):
-            after = index + len(_SEARCH_STRING)
-            if _is_assignment(cleaned, index, after):
-                rhs, index = _read_rhs(cleaned, _skip_equals(cleaned, after))
-                found.append(_literal_inner(rhs))
-                continue
-        index += 1
-    return found
-
-
-def _is_identifier(text: str, start: int) -> bool:
-    before = text[start - 1] if start else ""
-    after_at = start + len(_SEARCH_STRING)
-    after = text[after_at] if after_at < len(text) else ""
-    return not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_")
-
-
-def _is_assignment(text: str, start: int, after_name: int) -> bool:
-    if not statement_start(text, start):
-        return False
-    cursor = after_name
-    while cursor < len(text) and text[cursor] in " \t\r\n":
-        cursor += 1
-    return cursor < len(text) and text[cursor] == "="
-
-
-def _skip_equals(text: str, after_name: int) -> int:
-    cursor = after_name
-    while cursor < len(text) and text[cursor] != "=":
-        cursor += 1
-    return cursor + 1
-
-
-def _read_rhs(text: str, start: int) -> tuple[str, int]:
-    """Текст до `;` вне строкового литерала."""
-    index = start
-    in_string = False
-    while index < len(text):
-        char = text[index]
-        if char == '"':
-            if in_string and index + 1 < len(text) and text[index + 1] == '"':
-                index += 2
-                continue
-            in_string = not in_string
-        elif char == ";" and not in_string:
-            return text[start:index], index + 1
-        index += 1
-    return text[start:], len(text)
-
-
-def _literal_inner(rhs: str) -> str | None:
-    text = rhs.strip()
-    if len(text) < 2 or text[0] != '"' or not _closes_one_string(text):
-        return None
-    return text[1:-1].replace('""', '"')
-
-
-def _closes_one_string(text: str) -> bool:
-    index = 1
-    while index < len(text):
-        if text[index] == '"':
-            if index + 1 < len(text) and text[index + 1] == '"':
-                index += 2
-                continue
-            return index == len(text) - 1
-        index += 1
-    return False
-
-
 def _split_names(inner: str) -> list[str]:
     """Имена из литерала: разделители — запятая и пробел, пустые части отбрасываются (БСП:8565)."""
     return [part for part in re.split(r"[, ]+", inner) if part]
@@ -529,7 +461,7 @@ def _written_search_names(text: str) -> set[str]:
 
     Чтение `СвойстваПоиска["Имя"]` в условии присваиванием не считается.
     """
-    cleaned = strip_comments(text)
+    cleaned = strip_comments(live_code(text))
     names: set[str] = set()
     lower = cleaned.casefold()
     ident = "свойствапоиска"

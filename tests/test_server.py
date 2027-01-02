@@ -35,7 +35,7 @@ from tests.test_service_registration_retarget import setup as registration_setup
 DATA = Path(__file__).parent / "data"
 DUMP = DATA / "xmldump" / "main"
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("connected_inputs")]
 
 
 @pytest.fixture
@@ -167,6 +167,10 @@ EXPECTED_TOOLS = {
     "live_status",
     "live_format_support",
     "live_data_compare",
+    "live_data_read",
+    "live_data_profile",
+    "live_exchange_log",
+    "data_compare",
     "live_rules_dump",
     "live_rules_check",
     "live_registration_check",

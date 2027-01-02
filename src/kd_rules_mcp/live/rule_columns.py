@@ -11,7 +11,7 @@ from kd_rules_mcp.live.compare import EnumRule, EnumRules
 from kd_rules_mcp.validation.address import side_name
 from kd_rules_mcp.validation.call_graph import PKS_HANDLERS
 from kd_rules_mcp.validation.pks_export import export_kind
-from kd_rules_mcp.validation.search import _is_search
+from kd_rules_mcp.validation.search import is_search
 from kd_rules_mcp.validation.structure import SOURCE, TARGET, is_plain_group
 
 _ENUM_REF = "ПеречислениеСсылка."
@@ -92,7 +92,7 @@ def properties_of(items: list[Node], forced: str = "", nested: bool = False) -> 
         if item.tag != "Группа":
             # `Обязательное` ведёт в ту же таблицу поиска, что и `Поиск` (БСП:5344–5350). Группа
             # читается без неё: её свойства в поиск не входят (БСП:5331).
-            search = _is_search(item) and not nested
+            search = is_search(item) and not nested
             own = _reason(item, source, target)
             # Обработчик группы не делает параметр или служебную ПКС записью в реквизит.
             if reason == "handler" and own in ("parameter", "special"):

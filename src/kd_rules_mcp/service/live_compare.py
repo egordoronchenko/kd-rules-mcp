@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Sequence
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
@@ -13,16 +13,17 @@ from kd_rules_mcp.live.compare_rules import PkoQueries, pko_queries
 from kd_rules_mcp.live.compare_tables import table_queries
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.compare_read import Task, compare_read, read_rows
+from kd_rules_mcp.service.compare_view import (
+    check_limit,
+    column_names,
+    compared_columns,
+    comparison_answer,
+)
 
 if TYPE_CHECKING:
     from kd_rules_mcp.service.live import LiveMixin
 
 MAX_ROWS = 20_000
-_SHOWN_TEXT = 200
-_SECTIONS = ("only_source", "only_target", "duplicates", "rows")
-# Разделы, которые есть только при сверке строк внутри объекта.
-_ROW_SECTIONS = ("ambiguous", "no_rows")
-_CANDIDATES = 10
 
 
 def _query_params(text: str) -> set[str]:
@@ -35,7 +36,7 @@ def _query_params(text: str) -> set[str]:
     }
 
 
-def _is_partial(text: str) -> bool:
+def is_partial(text: str) -> bool:
     """`ПЕРВЫЕ` в любом месте запроса: выборка может быть частью целого.
 
     Подзапрос тоже урезает её (`ИЗ (ВЫБРАТЬ ПЕРВЫЕ …)`, `В (ВЫБРАТЬ ПЕРВЫЕ …)`), а отличить
@@ -46,43 +47,36 @@ def _is_partial(text: str) -> bool:
     )
 
 
-def _clip(value: Any) -> Any:
-    """Длинные строки в ответе обрезаются; целиком они в отчёте прогона."""
-    if isinstance(value, str) and len(value) > _SHOWN_TEXT:
-        return value[:_SHOWN_TEXT] + "…"
-    if isinstance(value, dict):
-        return {name: _clip(item) for name, item in value.items()}
-    if isinstance(value, list):
-        return [_clip(item) for item in value]
-    return value
+def check_max_rows(max_rows: int) -> None:
+    if type(max_rows) is not int or not 1 <= max_rows <= MAX_ROWS:
+        raise ValueError(f"max_rows: 1…{MAX_ROWS}")
 
 
-def _names(value: list[str] | None, title: str) -> list[str] | None:
-    if value is None:
-        return None
-    if not isinstance(value, list) or any(not isinstance(v, str) or not v.strip() for v in value):
-        raise ValueError(f"{title}: нужен список имён колонок")
-    names = [v.strip() for v in value]
-    if len({name.casefold() for name in names}) != len(names):
-        raise ValueError(f"{title}: имена повторяются")
-    return names
-
-
-def _candidates(item: dict[str, Any]) -> dict[str, Any]:
-    """Кандидаты в ответе — первые с каждой стороны и полные числа; все — в отчёте прогона."""
-    return item | {
-        side: {"items": item[side][:_CANDIDATES], "total": len(item[side])}
-        for side in ("source", "target")
-    }
-
-
-def compare_doubts(queries: tuple[str, str], built: PkoQueries | None) -> list[str]:
-    """Причины, по которым совпадение по этим запросам не доказано."""
-    doubts = [
-        f"{title}: в запросе есть ПЕРВЫЕ — выбраны, возможно, не все строки"
-        for title, query in zip(("источник", "приёмник"), queries, strict=True)
-        if _is_partial(query)
+def query_codes(queries: Sequence[str], params: dict[str, Any], max_rows: int) -> list[str]:
+    """Каждому запросу — только его параметры; лишний и недостающий — отказ до сети."""
+    given = {name.casefold(): (name, value) for name, value in params.items()}
+    if len(given) != len(params):
+        raise ValueError("params: имена повторяются")
+    used = [_query_params(query) for query in queries]
+    every = set().union(*used)
+    if missing := sorted(every - given.keys()):
+        raise ValueError(f"нет значений параметров запроса: {', '.join(missing)}")
+    if spare := sorted(name for folded, (name, _) in given.items() if folded not in every):
+        raise ValueError(f"параметров нет ни в одном запросе: {', '.join(spare)}")
+    return [
+        rows_code(query, dict(given[name] for name in sorted(names)), max_rows)
+        for query, names in zip(queries, used, strict=True)
     ]
+
+
+def whole_queries(source: str, target: str) -> tuple[bool, bool]:
+    """Весь ли ответ отдаёт запрос. Отбор `ГДЕ` полноту не меняет: границу назвал агент."""
+    return not is_partial(source), not is_partial(target)
+
+
+def compare_doubts(built: PkoQueries | None) -> list[str]:
+    """Причины, по которым совпадение по этим запросам не доказано."""
+    doubts = []
     if built is not None and built.lost_search:
         doubts.append(
             "ключ неполный: в него не вошли свойства поиска "
@@ -123,12 +117,10 @@ class LiveCompareMixin(ServiceBase):
         table: str | None = None,
         row_key: list[str] | None = None,
     ) -> dict[str, Any]:
-        if type(max_rows) is not int or not 1 <= max_rows <= MAX_ROWS:
-            raise ValueError(f"max_rows: 1…{MAX_ROWS}")
-        if type(limit) is not int or not 1 <= limit <= 200:
-            raise ValueError("limit: 1…200")
-        chosen_key, chosen_fields = _names(key, "key"), _names(fields, "fields")
-        chosen_rows = _names(row_key, "row_key")
+        check_max_rows(max_rows)
+        check_limit(limit)
+        chosen_key, chosen_fields = column_names(key, "key"), column_names(fields, "fields")
+        chosen_rows = column_names(row_key, "row_key")
         by_rules = rules_id is not None or pko is not None
         if table is not None and (not by_rules or not str(table).strip()):
             raise ValueError("table — имя табличной части приёмника, только с rules_id и pko")
@@ -159,17 +151,12 @@ class LiveCompareMixin(ServiceBase):
                 queries = (str(source_query), str(target_query))
             if not chosen_key:
                 raise ValueError("нужен key: одна или несколько колонок обоих запросов")
-            keys = {name.casefold() for name in chosen_key}
-            if any(name.casefold() in keys for name in chosen_rows or []):
-                raise ValueError("row_key: колонка уже есть в key")
-            keys |= {name.casefold() for name in chosen_rows or []}
-            if chosen_fields is not None:
-                chosen_fields = [name for name in chosen_fields if name.casefold() not in keys]
+            chosen_fields = compared_columns(chosen_key, chosen_fields, chosen_rows)
             codes = self._compare_codes(queries, params or {}, max_rows)
             if built is not None and built.plain is not None:
                 plain = self._compare_codes(built.plain, params or {}, max_rows)
-            doubts = compare_doubts(queries, built)
-            task = Task(chosen_key, chosen_fields, chosen_rows, doubts, built)
+            doubts, whole = compare_doubts(built), whole_queries(*queries)
+            task = Task(chosen_key, chosen_fields, chosen_rows, doubts, built, whole=whole)
             live = cast("LiveMixin", self)
             accesses = live._live_pair(source, target)
             run = live._live_run("live_data_compare")
@@ -196,65 +183,23 @@ class LiveCompareMixin(ServiceBase):
                     "skipped": built.skipped,
                     "notes": built.notes,
                 }
-            view = {
-                "verdict": result.verdict,
-                "reasons": result.reasons,
-                "source": {"base": source, "rows": sides[0].count, "read_at": sides[0].read_at},
-                "target": {"base": target, "rows": sides[1].count, "read_at": sides[1].read_at},
-                "key": result.key,
-                **({"row_key": result.row_key} if result.row_key is not None else {}),
-                "fields": result.fields,
-                "counts": result.counts,
-                "by_field": result.by_field,
-                "other_types": result.other_types,
-                **extra,
-            }
-            sections = {name: getattr(result, name) for name in _SECTIONS}
-            if result.row_key is not None:
-                sections |= {name: getattr(result, name) for name in _ROW_SECTIONS}
-            if links is not None:
-                sections["proved"] = links.proofs
-            report = run.path / "compare.json"
-            report.write_text(
-                json.dumps({**view, **sections}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-                newline="\n",
+            answer = comparison_answer(
+                result,
+                (
+                    {"base": source, "rows": sides[0].count, "read_at": sides[0].read_at},
+                    {"base": target, "rows": sides[1].count, "read_at": sides[1].read_at},
+                ),
+                extra,
+                links,
+                run.path,
+                self._host,
+                limit,
             )
-            return run.result(
-                report_path=self._host(report),
-                **view,
-                **{
-                    name: {
-                        "items": [
-                            _clip(_candidates(item) if name == "ambiguous" else item)
-                            for item in items[:limit]
-                        ],
-                        "total": len(items),
-                        "has_more": len(items) > limit,
-                    }
-                    for name, items in sections.items()
-                },
-            )
+            return run.result(**answer)
 
     @staticmethod
     def _compare_codes(
         queries: tuple[str, str], params: dict[str, Any], max_rows: int
     ) -> tuple[str, str]:
-        """Каждому запросу — только его параметры; лишний и недостающий — отказ до сети."""
-        given = {name.casefold(): (name, value) for name, value in params.items()}
-        if len(given) != len(params):
-            raise ValueError("params: имена повторяются")
-        used = [_query_params(query) for query in queries]
-        missing = sorted((used[0] | used[1]) - given.keys())
-        if missing:
-            raise ValueError(f"нет значений параметров запроса: {', '.join(missing)}")
-        spare = sorted(
-            name for folded, (name, _) in given.items() if folded not in used[0] | used[1]
-        )
-        if spare:
-            raise ValueError(f"параметров нет ни в одном запросе: {', '.join(spare)}")
-        source, target = (
-            rows_code(query, dict(given[name] for name in sorted(names)), max_rows)
-            for query, names in zip(queries, used, strict=True)
-        )
+        source, target = query_codes(queries, params, max_rows)
         return source, target

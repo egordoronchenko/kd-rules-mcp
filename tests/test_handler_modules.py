@@ -32,6 +32,7 @@ from kd_rules_mcp.validation.handler_modules import (
     MODULE_TEXT,
 )
 from kd_rules_mcp.validation.report import ValidationReport
+from kd_rules_mcp.validation.rules_plan import PlanClues
 from tests.test_validation_exchange_plan import exchange, pko, pks
 
 DUMP = Path(__file__).parent / "data" / "xmldump"
@@ -146,7 +147,10 @@ def test_new_executor_reports_missing_processor_procedure_and_other_text(build: 
     other = build(NEW, {"Обмен_Выгрузка": procedure("ПКО_Иное_ПередВыгрузкойОбъекта", "")})
     assert found(check(xml, other, None)) == [(MODULE_PROCEDURE, "ПКО «Товары»")]
     changed = build(NEW, {"Обмен_Выгрузка": procedure(BEFORE, "Отказ = Ложь;")})
-    assert found(check(xml, changed, None)) == [(MODULE_TEXT, "ПКО «Товары»")]
+    report = check(xml, changed, None)
+    assert found(report) == [(MODULE_TEXT, "ПКО «Товары»")]
+    # Нужный код может стоять в расширении, которого в структуре нет: сказано, что прочитано.
+    assert "Расширений нет" in report.issues[0].message
     same = build(NEW, {"Обмен_Выгрузка": procedure(BEFORE, "отказ  =  Истина; // причина")})
     assert found(check(xml, same, None)) == []
 
@@ -189,8 +193,10 @@ def test_unknown_mode_and_unknown_plan_are_skipped_with_reason(build: Build, tmp
     assert "не опознан" in skipped(unknown)[0]
     with closing(db.create(tmp_path / "old.sqlite")) as legacy:
         assert "MD83Exp" in skipped(check(xml, legacy, None))[0]
-    named = check_exchange_plan(load_exchange_rules(xml), build(NEW), None, "НетТакогоПлана")
-    assert "план" in skipped(named)[0]
+    named = check_exchange_plan(
+        load_exchange_rules(xml), build(NEW), None, PlanClues("НетТакогоПлана")
+    )
+    assert "плана обмена «НетТакогоПлана»" in skipped(named)[0]
     # Без обработчиков спрашивать нечего: пропуска нет.
     assert skipped(check(rules_xml(), build("Процедура Иное()\nКонецПроцедуры\n"), None)) == []
 

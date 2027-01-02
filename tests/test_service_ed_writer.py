@@ -41,6 +41,8 @@ from tests.test_ed_writer_profiles import verified_detection
 from tests.test_service_ed_authoring import make_dump
 from tests.test_service_ed_authoring import setup as setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/ed/writer"
 PLAN = "ПланФормата"
 

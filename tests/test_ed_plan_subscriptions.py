@@ -32,6 +32,8 @@ from tests.test_ed_writer_plan_content import add_content
 from tests.test_service_ed_writer import PLAN, apply_packet, build, manager_operations
 from tests.test_service_ed_writer import writer_setup as writer_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/xmldump/subscriptions"
 
 

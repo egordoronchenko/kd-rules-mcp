@@ -19,7 +19,6 @@ from kd_rules_mcp.errors import (
     LiveParseError,
     PreviewMismatchError,
     ScenarioFormatError,
-    WorkspacePathError,
 )
 from kd_rules_mcp.kd2.model import ExchangeRules
 from kd_rules_mcp.kd2.rules_io import load_rules
@@ -47,7 +46,6 @@ from kd_rules_mcp.live.scenario import (
 from kd_rules_mcp.live.scenario_checks import parse_observed
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.live import _node_ready, _required
-from kd_rules_mcp.service.paths import _is_absolute
 from kd_rules_mcp.service.scenario_run import ScenarioRunner
 from kd_rules_mcp.service.scenario_state import (
     Prepared,
@@ -132,11 +130,10 @@ class LiveScenarioMixin(ServiceBase):
         """Запросы всех сверок сценария по ПКО файла правил и хеш этого файла."""
         if scenario.rules is None:
             return None
-        path = file.parent / scenario.rules.path
-        if not self._inside_connected(path):
-            raise ScenarioFormatError(
-                "rules.path", "файл вне рабочей папки, папок проектов и папок правил"
-            )
+        try:
+            path = self._readable(file.parent / scenario.rules.path)
+        except Kd2Error as error:
+            raise ScenarioFormatError("rules.path", str(error)) from None
         data = _read(path, None)
         if data is None:
             raise ScenarioFormatError("rules.path", f"файла нет: «{self._host(path)}»")
@@ -180,18 +177,7 @@ class LiveScenarioMixin(ServiceBase):
         _scenario_name(path)
         live = cast("LiveMixin", self)
         with self._lock:
-            # Относительный путь — от рабочей папки, как у `live_scenario_save`.
-            relative = not _is_absolute(path)
-            file = (
-                self.workspace.resolve(self._write_path(path))
-                if relative
-                else self._read_path(path)
-            )
-            if not self._inside_connected(file):
-                raise WorkspacePathError(
-                    f"Сценарий «{path}» не прочитан: файл вне рабочей папки, папок проектов "
-                    "и папок правил"
-                )
+            file = self._read_path(path)
             data = _read(file)
             if data is None:
                 raise Kd2Error(f"Файл не найден: «{path}»")

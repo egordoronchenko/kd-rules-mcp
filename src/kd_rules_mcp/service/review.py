@@ -7,14 +7,13 @@ from typing import Any
 
 from kd_rules_mcp.errors import Kd2Error
 from kd_rules_mcp.kd2.model import ExchangeRules, RegistrationRules, object_name
-from kd_rules_mcp.kd2.queries import parse_queries
+from kd_rules_mcp.kd2.queries import changed_queries, parse_queries
 from kd_rules_mcp.kd2.rules_io import load_rules
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.views import page_limit, pro_view, slice_rows
 from kd_rules_mcp.validation.address import pro_addresses, rule_address, side_name
 from kd_rules_mcp.validation.call_graph import (
     CallEdge,
-    _pks_references,
     build_call_graph,
     call_site,
     scope_call,
@@ -31,16 +30,29 @@ from kd_rules_mcp.validation.handlers import (
     HandlerFile,
     handler_area,
     handler_sources,
+    public_kind,
 )
 from kd_rules_mcp.validation.property_trace import TracedPko, trace_property
 from kd_rules_mcp.validation.structure import (
     check_structures,
     ref_only_pko_codes,
+    unproven_pko_codes,
     unreachable_pko_codes,
 )
 
 _type_name = object_name
-_PROPERTY_PKO_FIELDS = ("address", "code", "source", "target", "reference_only", "unreachable")
+_PROPERTY_PKO_FIELDS = (
+    *("address", "code", "source", "target"),
+    *("reference_only", "mode_reason", "unreachable"),
+)
+
+
+def _mode_row(edge: CallEdge) -> dict[str, Any]:
+    """Режим вызова и, если он не однозначен, место, от которого он зависит."""
+    row: dict[str, Any] = {"validation_mode": edge.mode.label}
+    if edge.mode.reason and edge.mode.whole is not True:
+        row["mode_reason"] = edge.mode.reason
+    return row
 
 
 class ReviewMixin(ServiceBase):
@@ -74,7 +86,7 @@ class ReviewMixin(ServiceBase):
             "edges": graph.edges,
             "unreachable": unreachable_pko_codes(rules, graph),
             "ref_only": ref_only_pko_codes(rules, graph),
-            "reference_modes": _pks_references(rules, graph),
+            "unproven": unproven_pko_codes(rules, graph),
             "checks": checks,
             "evidence": {},
         }
@@ -127,26 +139,32 @@ class ReviewMixin(ServiceBase):
         Проект правил не нужен: данные — `HANDLER_PARAMS` и соседние константы. Список событий
         (39 коротких строк) отдаётся целиком, без страниц.
         """
-        kinds = sorted({found for found, _tag in EVENT_AREAS})
+        kinds = sorted({public_kind(found) for found, _tag in EVENT_AREAS})
+        kind = public_kind(kind) if kind else None
         if kind and kind not in kinds:
             raise Kd2Error(f"Неизвестный вид «{kind}»; допустимые: {', '.join(kinds)}")
         if not handler:
             rows = [
-                {"kind": found, "handler": tag, "area": area, "params": len(HANDLER_PARAMS[area])}
+                {
+                    "kind": public_kind(found),
+                    "handler": tag,
+                    "area": area,
+                    "params": len(HANDLER_PARAMS[area]),
+                }
                 for (found, tag), area in EVENT_AREAS.items()
-                if not kind or found == kind
+                if not kind or public_kind(found) == kind
             ]
             return {"items": rows, "total": len(rows)}
         try:
             found, tag, area = handler_area(kind, handler)
         except KeyError:
-            allowed = sorted({t for k, t in EVENT_AREAS if not kind or k == kind})
+            allowed = sorted({t for k, t in EVENT_AREAS if not kind or public_kind(k) == kind})
             scope = f" вида «{kind}»" if kind else " (без вида — имя области или однозначный тег)"
             raise Kd2Error(
                 f"Неизвестное событие «{handler}»{scope}; допустимые: {', '.join(allowed)}"
             ) from None
         return {
-            "kind": found,
+            "kind": public_kind(found),
             "handler": tag,
             "area": area,
             "template_lines": HANDLER_TEMPLATE_LINES[area],
@@ -213,8 +231,22 @@ class ReviewMixin(ServiceBase):
                 if isinstance(document, ExchangeRules)
                 else {}
             )
-            for h, loc in self._select_handlers(project_id, address, file, handler):
-                parsed = parse_queries(h.text, loc.line_offset, named)
+            selected = self._select_handlers(project_id, address, file, handler)
+            code = (
+                {item.code: str(item.get("Текст")) for item in document.algorithms()}
+                if isinstance(document, ExchangeRules)
+                else {}
+            )
+            changed: set[str] = set()
+            if any(
+                "запросы" in h.text.casefold() or "queries" in h.text.casefold()
+                for h, _ in selected
+            ):
+                # Именованный запрос один на всю выгрузку: его мог заменить любой обработчик файла.
+                for other, _ in self._review_handlers(project_id):
+                    changed |= changed_queries(other.text, named, code)
+            for h, loc in selected:
+                parsed = parse_queries(h.text, loc.line_offset, named, code, changed)
                 rows.extend(
                     {"address": h.address, "handler": h.event, "file": loc.name, **batch}
                     for batch in parsed["batches"]
@@ -257,10 +289,15 @@ class ReviewMixin(ServiceBase):
         if folder and folder.name == "Ext":
             candidates.append(folder.parent.parent / "ПравилаРегистрации" / "Ext" / "Template.txt")
         errors: list[str] = []
+        if folder is not None and not self._connected(folder):
+            candidates = []
+            errors.append("папка исходных правил не подключена: соседние файлы не прочитаны")
         for path in candidates:
-            if path in paths or not path.is_file():
+            if path in paths:
                 continue
             try:
+                if not self._readable(path).is_file():
+                    continue
                 stat = path.stat()
                 cached = self._adjacent_registration
                 if cached and cached[:3] == (path, stat.st_mtime_ns, stat.st_size):
@@ -374,7 +411,7 @@ class ReviewMixin(ServiceBase):
             edges = analysis["edges"]
             unreachable = analysis["unreachable"]
             ref_only = analysis["ref_only"]
-            reference_modes = analysis["reference_modes"]
+            unproven: dict[str, str] = analysis["unproven"]
             checks = analysis["checks"]
             branches: list[dict[str, Any]] = []
             calls: list[tuple[CallEdge, str | None]] = []
@@ -409,6 +446,19 @@ class ReviewMixin(ServiceBase):
             depth_limited = False
             by_code = {p.code.casefold(): p for p in rules.pko()}
 
+            def reference_only(code: str) -> dict[str, Any]:
+                """Уходит ли ПКО только ссылкой; `null` — не видно, рядом причина."""
+                if code in unproven:
+                    return {"reference_only": None, "mode_reason": unproven[code]}
+                if code in unreachable and (doubt := graph.unreachable_doubt(code)):
+                    return {"reference_only": None, "mode_reason": doubt}
+                return {"reference_only": code in ref_only}
+
+            def never_called(code: str) -> bool | None:
+                """ПКО не вызывается; явных вызовов нет, а доказать нельзя — `null`."""
+                unnamed = code in unreachable
+                return None if unnamed and graph.unreachable_doubt(code) else unnamed
+
             def visit(code: str, level: int, path: tuple[str, ...]) -> None:
                 nonlocal depth_limited
                 pko = by_code.get(code.casefold())
@@ -429,8 +479,8 @@ class ReviewMixin(ServiceBase):
                         "code": pko.code,
                         "source": pko.get("Источник"),
                         "target": pko.get("Приемник"),
-                        "reference_only": pko.code in ref_only,
-                        "unreachable": pko.code in unreachable,
+                        **reference_only(pko.code),
+                        "unreachable": never_called(pko.code),
                         "validation_evidence": slice_rows(analysis["evidence"][pko.code], 0, limit),
                         "checks": [
                             issue.to_dict() for issue in checks.issues if issue.address == address
@@ -459,10 +509,6 @@ class ReviewMixin(ServiceBase):
                     prop_address, target = edge.address, edge.target
                     linked = by_code.get(target.casefold())
                     linked_properties = linked.child("Свойства") if linked else None
-                    mode = next(
-                        (r for r in reference_modes.get(target, []) if r.address == prop_address),
-                        None,
-                    )
                     cascades.append(
                         {
                             "address": prop_address,
@@ -470,10 +516,8 @@ class ReviewMixin(ServiceBase):
                             "kind": edge.kind,
                             "depth": level + 1,
                             "path": [*path, target],
-                            "reference_only": target in ref_only,
-                            "validation_mode": "whole"
-                            if mode and mode.exports_whole
-                            else "reference",
+                            "reference_only": reference_only(target)["reference_only"],
+                            **_mode_row(edge),
                             "НеВыгружатьОбъектыСвойствПоСсылкам": linked.get(
                                 "НеВыгружатьОбъектыСвойствПоСсылкам"
                             )
@@ -521,6 +565,10 @@ class ReviewMixin(ServiceBase):
             roots.add("Конвертация")
             for edge, branch in calls:
                 call = asdict(scope_call(edge, roots))
+                del call["mode"]
+                call["whole"] = edge.mode.whole
+                if edge.mode.reason and edge.mode.whole is not True:
+                    call["mode_reason"] = edge.mode.reason
                 if branch is not None:
                     call["branch"] = branch
                 key = (
@@ -583,6 +631,7 @@ class ReviewMixin(ServiceBase):
                 branches=branches,
                 unreachable=unreachable,
                 ref_only=ref_only,
+                unproven=unproven,
                 found=bool(result["found"]),
                 depth_limited=depth_limited,
                 registration=[document for _origin, document in registration_kit[0]],
@@ -595,7 +644,7 @@ class ReviewMixin(ServiceBase):
                 result[section] = {"total": result[section]["total"], "omitted": True}
             result["pko"] = slice_rows(
                 [
-                    {name: row[name] for name in _PROPERTY_PKO_FIELDS}
+                    {name: row[name] for name in _PROPERTY_PKO_FIELDS if name in row}
                     for row in unique_pko
                     if pko_depth.get(str(row["address"]), 0) == 0
                 ],

@@ -17,6 +17,8 @@ from kd_rules_mcp.kd2.rules_io import dump_rules, load_rules
 from kd_rules_mcp.kd2.xmlstyle import forbidden_character
 from kd_rules_mcp.service import Kd2Service, Settings
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 DUMP = DATA / "registration" / "dump"
 FORBIDDEN = ["\x01", "\x0b", "\uffff", "\ud800"]
@@ -246,6 +248,19 @@ def test_service_save_and_restart_after_refusal(tmp_path: Path, char: str) -> No
     load_rules(Path(saved["path"]))
     restarted = _service(tmp_path)
     assert restarted.rules_get(project, "pko", code, "", 10)
+
+
+@pytest.mark.parametrize("text", ["А = 1;\r\n\tБ = 2;", "А\rБ\n\rВ\r", "\U0001f600\t\r\n"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_carriage_return_survives_round_trip(text: str, newline: str) -> None:
+    """Сравнение без приведения концов строк: код после импорта тот же посимвольно."""
+    raw = (DATA / "exchange_rules.xml").read_bytes().replace(b"\r\n", b"\n")
+    rules = load_rules(raw.replace(b"\n", newline.encode()))
+    assert isinstance(rules, ExchangeRules)
+    rules.pko()[0].values[HANDLER] = text
+    restored = load_rules(dump_rules(rules))
+    assert isinstance(restored, ExchangeRules)
+    assert restored.pko()[0].get(HANDLER) == text
 
 
 def test_service_allowed_characters_round_trip(tmp_path: Path) -> None:

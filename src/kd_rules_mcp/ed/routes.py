@@ -16,6 +16,8 @@ from stat import S_ISREG
 
 from lxml import etree as ET
 
+from kd_rules_mcp.dump_names import dump_name
+
 from .errors import EdFormatError, EdReadError, EdResourceLimitError
 from .forms import MANAGER_VERSIONS, VERSION_ROUTINE
 from .layer_model import LayeredManager, OperationKind
@@ -900,6 +902,8 @@ class _Reader:
                 kind = _local(node.tag)
                 if not label:
                     continue
+                if kind in ("ExchangePlan", "CommonModule", "Subsystem", "XDTOPackage"):
+                    dump_name(label)
                 if kind == "ExchangePlan":
                     plans.append(label)
                 elif kind == "CommonModule":
@@ -3291,7 +3295,9 @@ def _named_children(node: ET._Element, name: str) -> tuple[str, ...]:
     if objects is None:
         return ()
     return tuple(
-        (child.text or "").strip() for child in objects if _local(child.tag) == name and child.text
+        dump_name((child.text or "").strip())
+        for child in objects
+        if _local(child.tag) == name and child.text
     )
 
 

@@ -24,6 +24,8 @@ from tests import session_inputs
 from tests.test_ed_layers_handler_safety import extension_wrapper, pod_handler
 from tests.test_ed_layers_handlers import EXTENSION, SEND_BODY, base_document
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 ROOT = Path(__file__).parent / "data/ed/layers"
 MODULE = "CommonModules/МенеджерДемо/Ext/Module.bsl"
 

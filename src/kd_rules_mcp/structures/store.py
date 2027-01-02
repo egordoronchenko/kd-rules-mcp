@@ -22,7 +22,9 @@ from kd_rules_mcp.errors import Kd2Error, StructureNotFoundError
 from kd_rules_mcp.kd2 import bsl_preprocessor, bsl_text
 from kd_rules_mcp.structures import db, handler_modules, md83exp, xmlbuild, xmldump
 
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+MAX_STRUCTURE_ID = 64
+# Кириллица и «+» — в идентификаторе структуры с добавленными расширениями: имена расширений.
+_ID = re.compile(rf"[A-Za-z0-9][\w.+-]{{0,{MAX_STRUCTURE_ID - 1}}}")
 _CHUNK = 1 << 20
 
 
@@ -35,9 +37,7 @@ def _code_version(*modules: ModuleType) -> str:
 
 
 LOADER_VERSION = _code_version(db, md83exp)
-BUILDER_VERSION = _code_version(
-    db, xmldump, xmlbuild, handler_modules, bsl_text, bsl_preprocessor
-)
+BUILDER_VERSION = _code_version(db, xmldump, xmlbuild, handler_modules, bsl_text, bsl_preprocessor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +89,11 @@ def dump_fingerprint(roots: Sequence[Path]) -> str:
     return digest.hexdigest()
 
 
+def same_id(left: str, right: str) -> bool:
+    """Один ли это идентификатор: файловая система может не различать регистр."""
+    return left.casefold() == right.casefold()
+
+
 class StructureStore:
     """Каталог кэша структур."""
 
@@ -97,17 +102,33 @@ class StructureStore:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
     def path(self, structure_id: str) -> Path:
-        """Файл структуры; идентификатор — латиница, цифры, `_.-`, до 64 символов."""
+        """Файл структуры; идентификатор — буквы, цифры, `_.+-`, до 64 символов."""
         if not _ID.fullmatch(structure_id):
             raise Kd2Error(
-                f"Недопустимый идентификатор структуры «{structure_id}»: нужны латиница, цифры"
-                " и символы _.- (до 64 символов)"
+                f"Недопустимый идентификатор структуры «{structure_id}»: нужны буквы, цифры"
+                f" и символы _.+- (до {MAX_STRUCTURE_ID} символов), первая — латинская или цифра"
             )
         return self.cache_dir / f"{structure_id}.sqlite"
 
     def exists(self, structure_id: str) -> bool:
         """Есть ли структура в кэше."""
         return self.path(structure_id).is_file()
+
+    def _new_path(self, structure_id: str) -> Path:
+        """Файл для записи. Имя, которое отличается от имеющегося только регистром, — отказ.
+
+        В Windows это был бы тот же файл, и чужая структура заменилась бы молча.
+        """
+        path = self.path(structure_id)
+        known = self.ids()
+        if structure_id not in known:
+            for other in known:
+                if same_id(other, structure_id):
+                    raise Kd2Error(
+                        f"Структура «{other}» уже есть, а «{structure_id}» отличается от неё только"
+                        " регистром букв: назовите так же или дайте другое имя"
+                    )
+        return path
 
     def ids(self) -> list[str]:
         """Идентификаторы структур в кэше."""
@@ -178,7 +199,7 @@ class StructureStore:
 
         `force` — разобрать заново, даже если вход не изменился.
         """
-        self.path(structure_id)
+        self._new_path(structure_id)
         if not source.is_file():
             raise Kd2Error(f"Файл структуры не найден: {source}")
         expected = {
@@ -229,7 +250,7 @@ class StructureStore:
         Изменение выгрузки определяется по `dump_fingerprint`;
         `force` — собрать заново в любом случае.
         """
-        self.path(structure_id)
+        self._new_path(structure_id)
         roots = [main, *extensions]
         for root in roots:
             if not (root / "Configuration.xml").is_file():
@@ -259,6 +280,7 @@ class StructureStore:
                 "config_synonym": report.config_synonym,
                 "config_version": report.config_version,
                 "extensions": json.dumps(report.extensions, ensure_ascii=False),
+                "extension_versions": json.dumps([dump.version for dump in dumps[1:]]),
                 "counts": json.dumps(report.counts()),
                 "elapsed_s": str(round(time.monotonic() - started, 1)),
                 "unresolved": json.dumps(report.unresolved_types, ensure_ascii=False),

@@ -11,6 +11,8 @@ from pathlib import Path
 
 from lxml import etree
 
+from kd_rules_mcp.dump_names import dump_name
+
 # Виды объектов, которые выгружает MD83Exp, в порядке `ВыполнитьВыгрузку` (MD83Exp, строки 28–104).
 # Тег XML → (каталог выгрузки, вид КД, Description группы, Имя группы, префикс имени типа).
 KINDS: dict[str, tuple[str, str, str, str, str]] = {
@@ -546,12 +548,12 @@ def read_dump(root: Path) -> ConfigDump:
             continue
         tag = local(item)
         if tag == "EventSubscription":
-            path = root / "EventSubscriptions" / f"{(item.text or '').strip()}.xml"
+            path = root / "EventSubscriptions" / f"{dump_name((item.text or '').strip())}.xml"
             dump.subscriptions.append(read_subscription(path))
             continue
         directory = directories.get(tag)
         if directory is None:
             continue
-        path = root / directory / f"{(item.text or '').strip()}.xml"
+        path = root / directory / f"{dump_name((item.text or '').strip())}.xml"
         dump.objects.setdefault(tag, []).append(read_object(path, tag))
     return dump

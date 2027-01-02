@@ -17,15 +17,28 @@ from kd_rules_mcp.live.rule_columns import (
     single_writer,
     text,
 )
+from kd_rules_mcp.live.search_key import EXACT_DATE, by_period
 from kd_rules_mcp.validation.structure import SOURCE, TARGET
 
 MAX_HIDDEN = 100
 _ALIAS = "КД_Поиск_"
 _UNPROVED = "search_not_proved"
-_SEQUENCE = "ПоследовательностьПолейПоиска"
+SEQUENCE = "ПоследовательностьПолейПоиска"
 _PREDEFINED_FIELD = "ИмяПредопределенныхДанных"
 # Виды объектов с предопределёнными элементами: у них есть поле имени и поиск по нему.
 _PREDEFINED_KINDS = ("Справочник", "ПланВидовХарактеристик", "ПланСчетов", "ПланВидовРасчета")
+
+
+def algorithm_targets(index: RulesIndex) -> set[str]:
+    """Приёмники, поля поиска которых выбирает обработчик."""
+    return {text(pko, TARGET) for pko in index.by_code.values() if text(pko, SEQUENCE)}
+
+
+def search_ways(pko: Node) -> tuple[bool, bool]:
+    """Ищет ли обмен по UUID и доходит ли до полей поиска (БСП381:8538–8664)."""
+    by_uuid = enabled(pko, "СинхронизироватьПоИдентификатору")
+    proceed = enabled(pko, "ПродолжитьПоискПоПолямПоискаЕслиПоИдентификаторуНеНашли")
+    return by_uuid, not by_uuid or proceed
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,9 +82,7 @@ class LinkBuilder:
         self.hidden: list[HiddenColumn] = []
         # Без `ИмяПКО` в ссылке загрузка берёт алгоритм любого ПКО с этим приёмником
         # (БСП:12361–12367, 8239–8277, 8681–8691).
-        self._algorithms = {
-            text(pko, TARGET) for pko in index.by_code.values() if text(pko, _SEQUENCE)
-        }
+        self._algorithms = algorithm_targets(index)
         self._by_type: dict[str, LinkRule] = {}
         for source, pko in index.by_source.items():
             rule = self._plain(pko)
@@ -114,14 +125,13 @@ class LinkBuilder:
         # Правило исполняется для того объекта, который лежит в колонке, даже если в ПКО другой тип.
         own = _reference(text(pko, SOURCE))
         source = declared or own
-        by_uuid = enabled(pko, "СинхронизироватьПоИдентификатору")
-        proceed = enabled(pko, "ПродолжитьПоискПоПолямПоискаЕслиПоИдентификаторуНеНашли")
+        by_uuid, by_fields = search_ways(pko)
         kind = source.partition(".")[0]
         return LinkRule(
             source=source,
             target=target,
             by_uuid=by_uuid,
-            by_fields=not by_uuid or proceed,
+            by_fields=by_fields,
             handler=self._handler or bool(text(pko, "ПередВыгрузкой")),
             unproved=_UNPROVED,
             predefined=enum_rule(pko).values if kind in _PREDEFINED_KINDS else {},
@@ -172,7 +182,7 @@ class LinkBuilder:
 
     def _search(self, rule: LinkRule, pko: Node) -> list[Property]:
         """Поля поиска правила; пусто — повторить поиск по ним нельзя."""
-        if not rule.by_fields or text(pko, _SEQUENCE) or text(pko, TARGET) in self._algorithms:
+        if not rule.by_fields or text(pko, SEQUENCE) or text(pko, TARGET) in self._algorithms:
             return []
         listed = pko.child("Свойства")
         search = [
@@ -185,8 +195,5 @@ class LinkBuilder:
 
 def _by_period(rule: LinkRule, search: list[Property]) -> bool:
     """Номер и дата без «поиска по дате на равенство» — `НайтиПоНомеру` (БСП:8279–8305)."""
-    return (
-        rule.target.startswith("Документ.")
-        and {item.target.casefold() for item in search} == {"номер", "дата"}
-        and not any(enabled(item.node, "ПоискПоДатеНаРавенство") for item in search)
-    )
+    exact = any(enabled(item.node, EXACT_DATE) for item in search)
+    return by_period(rule.target, [item.target for item in search], exact)

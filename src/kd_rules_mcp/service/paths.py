@@ -1,6 +1,9 @@
 """Пути агента и настройки сервера из окружения (`KD2_*`)."""
 
+import ntpath
 import os
+import posixpath
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -65,6 +68,29 @@ def _strip_prefix(path: str, prefix: str) -> list[str] | None:
         return None
     tail = path.replace("\\", "/").rstrip("/")[len(norm_prefix) :]
     return [part for part in tail.split("/") if part]
+
+
+def plain_path(path: str) -> str:
+    r"""Абсолютный путь агента без `..` и без `\\?\`: папку по нему узнают до обращения к диску."""
+    if PureWindowsPath(path).is_absolute() and (os.name == "nt" or not path.startswith("/")):
+        text = path.replace("/", "\\")
+        if text.casefold().startswith("\\\\?\\unc\\"):
+            text = "\\\\" + text[8:]
+        elif text.startswith("\\\\?\\") and text[5:6] == ":":
+            text = text[4:]
+        return ntpath.normpath(text)
+    return posixpath.normpath(path) if PurePosixPath(path).is_absolute() else path
+
+
+def long_name(path: Path) -> Path:
+    """Короткое имя Windows (`PROGRA~1`) полностью; ссылки не раскрываются, нет файла — как было."""
+    if sys.platform != "win32" or "~" not in str(path) or str(path).startswith("\\\\"):
+        return path
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetLongPathNameW(str(path), buffer, len(buffer))
+    return Path(buffer.value) if 0 < size < len(buffer) else path
 
 
 def _is_absolute(path: str) -> bool:

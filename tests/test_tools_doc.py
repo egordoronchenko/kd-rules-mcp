@@ -134,7 +134,11 @@ def test_tool_schema_context_budget(tmp_path: Path) -> None:
     # message_read — один инструмент, 872 знака схемы и описания.
     # live_scenario_save и live_scenario_run — 1235 знаков: формат файла — в docs/tools.md.
     # table и row_key у live_data_compare — 283 знака (сверка строк табличной части).
-    assert len(serialized) <= 70_486, f"Схемы: {len(serialized)} знаков"
+    # data_compare (сверка готовых выборок) — 1556 знаков, как у live_data_compare.
+    # live_exchange_log и live_data_profile (разбор жалобы) — 2824 знака вместе.
+    # live_data_read — 688 знаков; exchange_plan у rules_validate и rules_save и extension_paths у
+    # structure_load_project — 469 знаков вместе.
+    assert len(serialized) <= 76_023, f"Схемы: {len(serialized)} знаков"
     descriptions = sum(len(tool.description or "") for tool in tools)
     assert descriptions >= 6_000, f"Описания инструментов: {descriptions} знаков"
     for tool in tools:

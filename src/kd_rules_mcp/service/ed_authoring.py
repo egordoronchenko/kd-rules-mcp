@@ -64,6 +64,7 @@ from kd_rules_mcp.authoring.ed.render import (
     render_handlers_authoring,
 )
 from kd_rules_mcp.authoring.ed.xml_dump import M, parse_xml, read_description
+from kd_rules_mcp.dump_names import dump_name
 from kd_rules_mcp.ed.address import AmbiguousAddressError, EntityNotFoundError, build_addresses
 from kd_rules_mcp.ed.layer_model import LayerDescriptor
 from kd_rules_mcp.ed.layer_reader import layer_key, read_extension_text
@@ -299,7 +300,7 @@ class EdAuthoringMixin(EdRoutesMixin, EdSchemaMixin, EdMixin):
         language = config.props.get("DefaultLanguage", "").removeprefix("Language.")
         names = (
             "Configuration.xml",
-            "Languages/" + language + ".xml",
+            "Languages/" + dump_name(language) + ".xml",
             "CommonModules/ОбменДаннымиПереопределяемый.xml",
             "CommonModules/ОбменДаннымиПереопределяемый/Ext/Module.bsl",
             "ExchangePlans/" + route.plan_name + ".xml",
@@ -694,6 +695,9 @@ class EdAuthoringMixin(EdRoutesMixin, EdSchemaMixin, EdMixin):
         # Сверка уже открытых снимков один раз; далее — размер/mtime прочитанных файлов.
         stamps = dict(extension_stamps)
         for path, fingerprint in paths.items():
+            # Каталог проектов — настройка самого сервера: путь к нему задаёт владелец.
+            if path != self.settings.projects_file.resolve():
+                self._readable(path)
             before = _file_stamp(path)
             try:
                 actual = self._hash_file(path)

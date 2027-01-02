@@ -10,9 +10,11 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import product
+from math import prod
 from typing import Any
 
 from kd_rules_mcp.live.compare import Cell, EnumRules, Side, compare_cells
+from kd_rules_mcp.live.search_key import same_text, unreachable
 
 MAPPING, PREDEFINED, SEARCH = "mapping", "predefined", "search"
 EQUAL, UNCERTAIN, DIFFERENT = "equal", "uncertain", "different"
@@ -306,8 +308,16 @@ class Links:
                     {_uuid(item)} | (self._field_mapped(rule, n, item) if same else set())
                     for n, item in enumerate(cells)
                 ]
-                for refs in product(*wanted):
-                    uuids = same.get(refs, ())
+                # Сочетаний ссылок бывает больше, чем записей: перебирается то, чего меньше.
+                if prod(map(len, wanted)) <= len(same):
+                    fitting = (same.get(refs, ()) for refs in product(*wanted))
+                else:
+                    fitting = (
+                        uuids
+                        for refs, uuids in same.items()
+                        if all(ref in known for ref, known in zip(refs, wanted, strict=True))
+                    )
+                for uuids in fitting:
                     many = many or len(uuids) > _MAX_SAME
                     if len(uuids) <= _MAX_SAME:
                         found.update(uuids)
@@ -432,13 +442,14 @@ class Links:
         if item.cut or (source.kind == "string" and _by_pattern(item, source, target)):
             # В поиск уходит дополненное нулями значение (БСП:3550–3576, 12225–12227) или шаблон.
             return UNCERTAIN
+        if unreachable(target.kind):
+            return UNCERTAIN
         outcome = compare_cells(source, target, item.enums)
         if outcome is None:
             return EQUAL
         # Запрос поиска строки по регистру не различает.
-        if (
-            source.kind == target.kind == "string"
-            and source.value.casefold() == target.value.casefold()
+        if source.kind == target.kind == "string" and same_text(source.value) == same_text(
+            target.value
         ):
             return EQUAL
         status, reason = outcome
@@ -638,4 +649,4 @@ def _rough(cell: Cell) -> Any:
         or (cell.kind, cell.value) == ("boolean", "false")
     ):
         return ""
-    return cell.kind, cell.value.casefold() if cell.kind == "string" else cell.value
+    return cell.kind, same_text(cell.value) if cell.kind == "string" else cell.value

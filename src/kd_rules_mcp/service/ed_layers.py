@@ -93,7 +93,9 @@ def extension_paths(paths: list[str], resolve_path: Callable[[str], Path]) -> tu
     for path in paths:
         try:
             roots.append(resolve_path(path).resolve())
-        except (Kd2Error, OSError) as error:
+        except Kd2Error as error:
+            raise EdReadError(f"Расширение недоступно. {error}") from error
+        except OSError as error:
             raise EdReadError(
                 f"Расширение недоступно: {path}; проверьте путь к выгрузке"
             ) from error

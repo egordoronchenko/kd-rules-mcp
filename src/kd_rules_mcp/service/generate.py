@@ -26,7 +26,7 @@ from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.views import clip, page_limit, registration_object
 from kd_rules_mcp.structures.db import read_meta
 from kd_rules_mcp.structures.handler_modules import ABSENT, MODULE, TEXT, HandlerModules
-from kd_rules_mcp.validation.exchange_plan import resolve_plan_name
+from kd_rules_mcp.validation.rules_plan import plan_clues, require_asked_plan, resolve_plans
 
 
 def _require_module_mode(structure_id: str, modules: HandlerModules | None) -> None:
@@ -71,17 +71,16 @@ class GenerateMixin(ServiceBase):
             with self._structure(structure_id) as conn:
                 meta = read_meta(conn)
                 _require_module_mode(structure_id, HandlerModules.load(meta))
-                source = self.workspace.get(project_id).source_path
-                asked = (exchange_plan or "").strip().removeprefix("ПланОбмена.") or None
-                plan = resolve_plan_name(conn, asked, source.parts if source else ())
-            if plan is None:
-                raise Kd2Error(
-                    f"План обмена «{asked}» в структуре «{structure_id}» не найден"
-                    if asked
-                    else "План обмена этих правил не определён: передайте exchange_plan"
+                clues = plan_clues(
+                    exchange_plan, rules_path=self.workspace.get(project_id).rules_path
                 )
+                require_asked_plan(clues, (conn,))
+                found = resolve_plans(clues, (conn,))[0]
+            plan = found.name
+            if plan is None:
+                raise Kd2Error(f"Структура «{structure_id}»: {found.reason}")
             kit = build_handlers_extension(
-                read_handlers_host(Path(meta["source_path"])),
+                read_handlers_host(self._readable(Path(meta["source_path"]))),
                 plan,
                 exchange,
                 correspondent,

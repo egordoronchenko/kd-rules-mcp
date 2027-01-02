@@ -1,6 +1,6 @@
 [project]
 name = "kd-rules-mcp"
-version = "1.23.0"
+version = "1.24.0"
 description = "MCP-сервер правил обмена «Конвертации данных 2» (1С): разбор, сопоставление, правка и проверка"
 readme = "README.md"
 license = "MIT"
@@ -24,7 +24,8 @@ build-backend = "uv_build"
 target-version = "py312"
 line-length = 100
 # Скиллы — тексты и служебные скрипты для агентов, не код сервера.
-extend-exclude = ["reference", "base", "structures", ".claude/skills", ".cursor/skills"]
+# С `/*` — только папки в корне: одно имя исключило бы и пакеты `structures`, `reference` в `src`.
+extend-exclude = ["reference/*", "base/*", "structures/*", ".claude/skills", ".cursor/skills"]
 
 [tool.ruff.format]
 # Отчёты проверок хранятся дословно, вместе с примерами кода внутри них.

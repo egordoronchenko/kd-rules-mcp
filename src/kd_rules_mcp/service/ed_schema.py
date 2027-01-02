@@ -45,7 +45,9 @@ class EdSchemaMixin(ServiceBase):
     def _schema_path(self, path: str) -> Path:
         try:
             return self._read_path(path).resolve()
-        except (Kd2Error, OSError) as error:
+        except Kd2Error as error:
+            raise EdSchemaReadError(f"Пакет XDTO недоступен. {error}") from error
+        except OSError as error:
             raise EdSchemaReadError("Пакет XDTO недоступен по переданному пути") from error
 
     def _schema_project(self, schema_id: str) -> SchemaProject:

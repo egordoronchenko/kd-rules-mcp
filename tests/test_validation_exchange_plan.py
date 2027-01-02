@@ -29,9 +29,9 @@ from kd_rules_mcp.validation.exchange_plan import (
     SOURCE_VERSION,
     TABLE_NO_CLEAR,
     check_exchange_plan,
-    plan_name_from_path,
 )
 from kd_rules_mcp.validation.report import Issue, ValidationReport
+from kd_rules_mcp.validation.rules_plan import PlanClues, plan_name_from_path
 
 DUMP = Path(__file__).parent / "data" / "xmldump"
 ENUM = "ПеречислениеСсылка.Виды"
@@ -259,8 +259,8 @@ def test_opaque_search_handler_is_skipped(sides: tuple[sqlite3.Connection, ...])
     report = run(exchange(pko("Счета", CHART, CHART, extra=extra)), sides[0], sides[1])
     assert hits(report, PREDEFINED_PKZ) == []
     assert skips(report, PREDEFINED_PKZ) == [
-        "ПКО «Счета»: обработчик поиска непрозрачен — не видно, "
-        "ищет ли он по имени предопределённого"
+        "ПКО «Счета»: обработчик поиска работает с предопределёнными или непрозрачен — не видно, "
+        "найдёт ли он элемент"
     ]
 
 
@@ -292,7 +292,12 @@ def test_document_without_posted_warns_until_handler_sets_mode(
     ]
     on_load = "<ПриЗагрузке>РежимЗаписи = РежимЗаписиДокумента.Проведение;</ПриЗагрузке>"
     loaded = run(income(extra=on_load), source, target)
-    assert hits(loaded, DOCUMENT_POSTING) == []
+    # Исполнитель сравнивает режим со строками; значение перечисления уходит в ветку «Иначе»,
+    # где решает `Объект.Проведен` (БСП381:10590–10622).
+    assert [issue.message for issue in hits(loaded, DOCUMENT_POSTING)] == [
+        POSTING_MESSAGE + "; «РежимЗаписи» задан, но исполнитель сравнивает его со строками "
+        "«Проведение», «ОтменаПроведения» и «Запись», другое значение не действует"
+    ]
     # Атрибут «РежимЗаписи» пишется до «ПриВыгрузке», присваивание в нём режим уже не меняет.
     late = '<ПриВыгрузке>РежимЗаписи = "Проведение";</ПриВыгрузке>'
     late_hits = hits(run(income(extra=late), source, target), DOCUMENT_POSTING)
@@ -306,8 +311,8 @@ def test_opaque_posting_handler_is_skipped(sides: tuple[sqlite3.Connection, ...]
     report = run(income(extra=extra), sides[0], sides[1])
     assert hits(report, DOCUMENT_POSTING) == []
     assert skips(report, DOCUMENT_POSTING) == [
-        "ПКО «Приход»: обработчик «ПослеЗагрузки» непрозрачен — не видно, "
-        "задаёт ли он режим записи или «Проведен»"
+        "ПКО «Приход»: не видно, задают ли обработчики режим записи или «Проведен», — "
+        "ПослеЗагрузки, строка 1: исполняется код, которого не видно"
     ]
     no_target = run(exchange(pko("Приход", DOC, DOC)), sides[0], None)
     assert skips(no_target, DOCUMENT_POSTING) == [
@@ -326,6 +331,10 @@ def test_object_write_warns_only_on_direct_call(sides: tuple[sqlite3.Connection,
     assert (
         hits(run(exchange(pko("Приход", DOC, DOC, extra=other)), source, target), OBJECT_WRITE)
         == []
+    )
+    dead = "<ПослеЗагрузки>Возврат; Объект.Записать();</ПослеЗагрузки>"
+    assert (
+        hits(run(exchange(pko("Приход", DOC, DOC, extra=dead)), source, target), OBJECT_WRITE) == []
     )
     commented = "<ПослеЗагрузки>// Объект.Записать();\nА = 1;</ПослеЗагрузки>"
     assert (
@@ -428,8 +437,8 @@ def test_export_key_without_remembering_warns(sides: tuple[sqlite3.Connection, .
     )
     assert hits(skipped, EXPORT_KEY) == []
     assert skips(skipped, EXPORT_KEY) == [
-        "ПКО «Номенклатура»: «ПередВыгрузкой» непрозрачен — не видно, "
-        "включает ли обработчик запоминание выгруженных"
+        "ПКО «Номенклатура»: не видно, включают ли обработчики запоминание выгруженных, — "
+        "ПКО «Номенклатура», ПередВыгрузкой, строка 2: исполняется код, которого не видно"
     ]
 
 
@@ -532,8 +541,9 @@ def test_export_cache_without_key_warns_and_does_not_overlap_export_key(
     )
     assert hits(skipped, EXPORT_CACHE) == []
     assert skips(skipped, EXPORT_CACHE) == [
-        "ПКО «Номенклатура»: «ПередВыгрузкой» непрозрачен — не видно, задаёт ли обработчик "
-        "«КлючВыгружаемыхДанных» при включённом запоминании"
+        "ПКО «Номенклатура»: не видно, задают ли обработчики «КлючВыгружаемыхДанных» при "
+        "включённом запоминании, — ПКО «Номенклатура», ПередВыгрузкой, строка 2: исполняется код, "
+        "которого не видно"
     ]
     unknown = "<ПередВыгрузкой>ЗапоминатьВыгруженные = ФлагКэша;</ПередВыгрузкой>"
     unknown_report = run(
@@ -755,6 +765,30 @@ def test_attached_processing_instance_created_elsewhere_silences_every_reader(
         "алгоритм «Создать»: «Текст» присваивает «ДопОбработки» целиком — не видно, "
         "создан ли экземпляр"
     ]
+
+
+@pytest.mark.parametrize(
+    ("caller", "warned"),
+    [
+        ('ВыгрузитьПоПравилу(Объект,, ДанныеУЦ,, "Номенклатура");', False),
+        # Вызов за безусловным выходом ключа не передаст.
+        ('Возврат; ВыгрузитьПоПравилу(Объект,, ДанныеУЦ,, "Номенклатура");', True),
+        ('Если Ложь Тогда ВыгрузитьПоПравилу(Объект,, Д,, "Номенклатура"); КонецЕсли;', True),
+    ],
+)
+def test_incoming_key_from_code_that_never_runs(
+    sides: tuple[sqlite3.Connection, ...], caller: str, warned: bool
+) -> None:
+    source, target = sides
+    body = pks("Артикул", "Артикул", "<ПолучитьИзВходящихДанных>true</ПолучитьИзВходящихДанных>")
+    extra = f"<ПередВыгрузкой>{caller}</ПередВыгрузкой>"
+    export = (
+        "<Правило><Код>В</Код><КодПравилаКонвертации>Номенклатура</КодПравилаКонвертации></Правило>"
+    )
+    rules = exchange(pko("Номенклатура", NOMENCLATURE, NOMENCLATURE, body, extra=extra), pvd=export)
+    report = run(rules, source, target)
+    assert bool(hits(report, INCOMING_KEY)) is warned
+    assert bool(skips(report, INCOMING_KEY)) is not warned
 
 
 def test_incoming_key_missing_warns_until_handler_fills_it(
@@ -1204,11 +1238,11 @@ def test_multiple_pvd_of_one_type_keeps_only_the_first(
     unknown = run(exchange(pvd=rules), None, None)
     assert hits(unknown, MULTIPLE_PVD) == []
     assert skips(unknown, MULTIPLE_PVD) == [
-        "ПВД «Первое»: состав плана обмена неизвестен: не видно, регистрируется ли объект"
+        "ПВД «Первое»: состав плана обмена неизвестен: структура не передана"
     ]
 
 
-_PLAN_UNKNOWN = "состав плана обмена неизвестен: не видно, регистрируется ли объект"
+_PLAN_UNKNOWN = "состав плана обмена неизвестен"
 _REFUSAL = (
     f"«Отказ» в «ПередОбработкой» ПВД «В» при обмене через план не проверяется: "
     f"зарегистрированные объекты «{DOC}» будут выгружены. "
@@ -1255,7 +1289,8 @@ def test_pvd_refusal_is_separate_from_selection(
         "</Правило>"
     )
     assert skips(run(exchange(pvd=opaque), source, target), PVD_REFUSAL) == [
-        "ПВД «В»: «ПередОбработкой» непрозрачен — не видно, присваивается ли «Отказ = Истина»"
+        "ПВД «В»: не видно, присваивается ли «Отказ = Истина», — ПередОбработкой, строка 1: "
+        "исполняется код, которого не видно"
     ]
     # Контрагентов в составе плана «Обмен» нет — отказ для выгрузки без плана, замечания нет.
     outside = run(exchange(pvd=_refusal("СправочникСсылка.Контрагенты")), source, target)
@@ -1263,12 +1298,12 @@ def test_pvd_refusal_is_separate_from_selection(
     assert skips(outside, PVD_REFUSAL) == []
     unknown = run(exchange(pvd=_refusal()), None, None)
     assert hits(unknown, PVD_REFUSAL) == []
-    assert skips(unknown, PVD_REFUSAL) == [f"ПВД «В»: {_PLAN_UNKNOWN}"]
+    assert skips(unknown, PVD_REFUSAL) == [f"ПВД «В»: {_PLAN_UNKNOWN}: структура не передана"]
     missing_plan = check_exchange_plan(
-        load_exchange_rules(exchange(pvd=_refusal())), source, target, "НетТакого"
+        load_exchange_rules(exchange(pvd=_refusal())), source, target, PlanClues("НетТакого")
     )
     assert hits(missing_plan, PVD_REFUSAL) == []
-    assert skips(missing_plan, PVD_REFUSAL) == [f"ПВД «В»: {_PLAN_UNKNOWN}"]
+    assert "плана обмена «НетТакого»" in skips(missing_plan, PVD_REFUSAL)[0]
 
 
 def test_several_plans_without_a_name_leave_refusal_unknown() -> None:
@@ -1290,9 +1325,10 @@ def test_several_plans_without_a_name_leave_refusal_unknown() -> None:
     )
     report = check_exchange_plan(load_exchange_rules(exchange(pvd=_refusal())), connection, None)
     assert hits(report, PVD_REFUSAL) == []
-    assert skips(report, PVD_REFUSAL) == [f"ПВД «В»: {_PLAN_UNKNOWN}"]
+    (reason,) = skips(report, PVD_REFUSAL)
+    assert reason.startswith(f"ПВД «В»: {_PLAN_UNKNOWN}: ") and "exchange_plan" in reason
     named = check_exchange_plan(
-        load_exchange_rules(exchange(pvd=_refusal())), connection, None, "Первый"
+        load_exchange_rules(exchange(pvd=_refusal())), connection, None, PlanClues("Первый")
     )
     assert [issue.message for issue in hits(named, PVD_REFUSAL)] == [_REFUSAL]
     # Папка живых правил названа именем плана: каталог пути называет план без явного имени.
@@ -1300,15 +1336,17 @@ def test_several_plans_without_a_name_leave_refusal_unknown() -> None:
         load_exchange_rules(exchange(pvd=_refusal())),
         connection,
         None,
-        None,
-        ("C:", "проект", "ПравилаОбмена", "Первый"),
+        PlanClues(folders=("C:", "проект", "ПравилаОбмена", "Первый")),
     )
     assert [issue.message for issue in hits(hinted, PVD_REFUSAL)] == [_REFUSAL]
     # Два каталога пути равны именам двух планов — выбора нет.
     both = check_exchange_plan(
-        load_exchange_rules(exchange(pvd=_refusal())), connection, None, None, ("Первый", "Второй")
+        load_exchange_rules(exchange(pvd=_refusal())),
+        connection,
+        None,
+        PlanClues(folders=("Первый", "Второй")),
     )
-    assert skips(both, PVD_REFUSAL) == [f"ПВД «В»: {_PLAN_UNKNOWN}"]
+    assert "exchange_plan" in skips(both, PVD_REFUSAL)[0]
     connection.close()
 
 

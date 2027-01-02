@@ -4,12 +4,12 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
 
 from kd_rules_mcp.errors import LiveBaseRefusedError, LiveStageError
 from kd_rules_mcp.live.response import literal
-from kd_rules_mcp.service import Kd2Service, Settings
 from tests.compare_rules_xml import SYNC, group, pko, pks, search, tag, write_rules
+
+pytestmark = pytest.mark.usefixtures("connected_inputs")
 
 RULES = Path(__file__).parent / "data" / "exchange_rules.xml"
 QUERY = "ВЫБРАТЬ Т.Код КАК К, Т.Имя КАК И ИЗ Справочник.А КАК Т"
@@ -39,38 +39,8 @@ class Database:
 
 
 @pytest.fixture
-def service(tmp_path: Path):
-    projects, folders = {}, {}
-    for name in ("bp", "do"):
-        folder = folders[name] = tmp_path / name
-        folder.mkdir()
-        (folder / ".dev.env").write_text("IB_USER=agent\nIB_PASSWORD=test-only\n", encoding="utf-8")
-        (folder / ".mcp.json").write_text(
-            json.dumps({"mcpServers": {"data": {"url": f"http://unused/{name}"}}}), encoding="utf-8"
-        )
-        base = {
-            "role": "песочница",
-            "configuration": "full",
-            "connection": f'Srvr="server";Ref="{name}";',
-            "data_mcp": "data",
-            "dev_env": ".dev.env",
-        }
-        projects[name] = {
-            "name": name,
-            "mcp_config": ".mcp.json",
-            "configurations": {"full": {"dump": "main"}},
-            "bases": {"dev": base, "prod": {**base, "role": "боевая"}},
-        }
-    path = tmp_path / "projects.yaml"
-    path.write_text(yaml.safe_dump({"projects": projects}, allow_unicode=True), encoding="utf-8")
-    return Kd2Service(
-        Settings(
-            projects_file=path,
-            project_dirs=folders,
-            cache_dir=tmp_path / "cache",
-            workspace=tmp_path / "workspace",
-        )
-    )
+def service(live_service):
+    return live_service
 
 
 def connect(service, source: Database, target: Database) -> None:
@@ -119,6 +89,26 @@ def test_parameters_go_only_to_their_query(service):
 def test_partial_selection_is_not_proof(service, query, verdict):
     connect(service, Database(["s1", "sа"]), Database(["s1", "sа"]))
     assert service.live_data_compare("bp.dev", "do.dev", query, QUERY, ["К"])["verdict"] == verdict
+
+
+@pytest.mark.parametrize(
+    ("parts", "verdict"),
+    [
+        ((False, False), "differences"),
+        ((True, False), "uncertain"),
+        ((False, True), "differences"),
+        ((True, True), "uncertain"),
+    ],
+)
+def test_record_outside_the_first_ones_is_not_a_difference(service, parts, verdict):
+    """Жалоба: источник — «первые 5», в приёмнике запись больше — это не «лишняя в приёмнике»."""
+    connect(service, Database(["s1", "sа"]), Database(["s1", "sа"], ["s2", "sб"]))
+    first = QUERY.replace("ВЫБРАТЬ", "ВЫБРАТЬ ПЕРВЫЕ 5", 1)
+    queries = [first if part else QUERY for part in parts]
+    answer = service.live_data_compare("bp.dev", "do.dev", *queries, ["К"])
+    assert answer["verdict"] == verdict, answer["reasons"]
+    assert answer["only_target"]["total"] == 1
+    assert any("ПЕРВЫЕ" in reason for reason in answer["reasons"]) == any(parts)
 
 
 @pytest.mark.parametrize(
@@ -333,6 +323,20 @@ def _lost_key_rules(tmp_path: Path, name: str) -> Path:
         '<Приемник Имя="Имя" Вид="Реквизит"/></Свойство>'
     )
     return _rules_file(tmp_path, name, _owner_rule(number, date, field))
+
+
+def test_group_inside_group_is_refused_with_own_queries(service, tmp_path):
+    """Отказ — до сети, с адресом вложенной группы и выходом: передать свои запросы."""
+    nested = f"<Группа><Код>1</Код><Группа><Код>2</Код>{_KIND}</Группа></Группа>"
+    path = _rules_file(tmp_path, "nested.xml", _owner_rule(_SEARCH, nested))
+    project = service.rules_open(str(path))["project_id"]
+    side = Database()
+    connect(service, side, side)
+    with pytest.raises(ValueError, match="группа внутри группы") as caught:
+        service.live_data_compare("bp.dev", "do.dev", rules_id=project, pko="П")
+    assert str(caught.value).startswith("ПКО «П» / ПКС ")
+    assert "source_query" in str(caught.value) and "target_query" in str(caught.value)
+    assert not side.codes
 
 
 def test_lost_key_is_uncertain(service, tmp_path):

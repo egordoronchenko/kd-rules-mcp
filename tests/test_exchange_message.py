@@ -330,6 +330,15 @@ def test_form_listing_without_ref() -> None:
     assert [(row["form"], row["ref"]) for row in answer["references_only"]["items"]] == [
         ("reference_only", C)
     ]
+    # У каждой строки списка — место в файле и правило; у удаления правила в файле нет.
+    lines = data.decode().split("\n")
+    rows = [*answer["objects"]["items"], *answer["references_only"]["items"]]
+    starts = ["<Объект", "<УдалениеОбъекта", "<Объект"]
+    for row, start in zip(rows, starts, strict=False):
+        assert lines[row["line"] - 1].startswith(start)
+    assert rows[0]["line"] < rows[1]["line"] < rows[2]["line"]
+    assert "<Ссылка" in lines[rows[3]["line"] - 1]
+    assert [row["rule"] for row in rows] == ["Партнер", None, "Партнер", "Партнер"]
     page = ask(data, ref=None, offset=1, limit=1)["objects"]
     assert [row["ref"] for row in page["items"]] == [uid(5)]
     assert page["total"] == 3 and page["has_more"]
@@ -417,6 +426,15 @@ def test_absent_is_not_claimed_for_objects_without_id() -> None:
     ]
 
 
+def test_reference_only_counts_objects_without_id() -> None:
+    """Объект мог уйти и целиком, но без идентификатора: сомнение названо вместе с числом."""
+    answer = ask(message(invoice(B, owner(A)), partner(None), partner(None), invoice(None)))
+    assert answer["form"] == "reference_only"
+    (reason,) = answer["reasons"]
+    assert (reason["reason"], reason["count"]) == ("objects_without_id", 2)
+    assert [(row["rule"], row["count"]) for row in reason["rules"]] == [("Партнер", 2)]
+
+
 def test_absent_other_type_without_id_is_no_doubt() -> None:
     assert ask(message(invoice(None), partner(B)))["form"] == "absent"
 
@@ -439,6 +457,9 @@ def test_absent_same_id_with_unknown_type() -> None:
     odd = f'<Объект Тип="" ИмяПравила="Нет">{link(A, "", "")}</Объект>'
     answer = ask(message(odd, partner(B)))
     assert answer["form"] == "uncertain" and reasons(answer) == ["same_id_unknown_type"]
+    (place,) = answer["reasons"][0]["places"]
+    assert (place["ref"], place["line"], place["rule"]) == (A, 4, "Нет")
+    assert place["address"] == "/ФайлОбмена/Объект[1]" and place["source_type"] is None
 
 
 # Перебор: что есть в файле → форма и причины. Ожидание записано правилом спецификации, а не кодом
@@ -711,6 +732,41 @@ def test_property_values_stay_out_of_the_object_answer() -> None:
     ]
 
 
+def test_search_fields_are_apart_from_the_page() -> None:
+    """Поля ссылки видны при любой странице реквизитов; имя в обоих местах — в обоих списках."""
+    body = value("ИНН", "77") + "".join(value(f"П{n}", "1") for n in range(80))
+    search = value("ИНН", "СЕКРЕТ") + value("КПП", None) + prop("Счет", CONTRACT, "<Нпп>4</Нпп>")
+    data = message(partner(A, body, search=search))
+    for offset, first in ((0, "{УникальныйИдентификатор}"), (50, "П45")):
+        (place,) = ask(data, offset=offset)["places"]
+        fields = place["search_fields"]
+        assert [(row["name"], row["state"]) for row in fields["items"]] == [
+            ("{УникальныйИдентификатор}", "value"),
+            ("ИНН", "value"),
+            ("КПП", "empty"),
+            ("Счет", "value"),
+        ]
+        assert "решает ПКО" in fields["note"]
+        assert fields["total"] == 4 and "СЕКРЕТ" not in str(place)
+        assert place["properties"]["total"] == 85
+        assert place["properties"]["items"][0]["name"] == first
+    parts = [
+        row["part"]
+        for row in ask(data, limit=200)["places"][0]["properties"]["items"]
+        if row["name"] == "ИНН"
+    ]
+    assert parts == ["search", "body"]
+
+
+def test_search_fields_limit_and_absence() -> None:
+    many = "".join(value(f"П{n}", "1") for n in range(60))
+    (place,) = ask(message(partner(A, search=many)))["places"]
+    assert len(place["search_fields"]["items"]) == 50 and place["search_fields"]["total"] == 61
+    data = message(partner(A, value("ИНН", "1")))
+    (asked,) = ask(data, names=lambda _codes: [PropertyName("ИНН", None)])["places"]
+    assert "search_fields" not in asked
+
+
 @pytest.mark.parametrize("text", ["", "не uuid", "123", A + "0", f"{A} {B}"])
 def test_ref_must_be_uuid(text: str) -> None:
     with pytest.raises(ValueError, match="UUID"):
@@ -911,6 +967,13 @@ def test_truncated_object_is_never_called_whole(ref: str | None) -> None:
     for size in range(full.index("<Объект".encode()) + 80, end):
         assert "whole" not in forms(ask(full[:size], ref=ref)), size
     assert ("whole" in forms(ask(full[:end], ref=ref))) == (ref != C)
+
+
+def test_truncated_object_in_the_listing_is_uncertain() -> None:
+    broken = partner(A, value("ИНН", "77"), close=False)
+    rows = ask(message(partner(B), broken, close=False), ref=None)["objects"]["items"]
+    assert [(row["ref"], row["form"]) for row in rows] == [(B, "whole"), (A, "uncertain")]
+    assert rows[1]["complete"] is False
 
 
 @pytest.mark.parametrize("found", list(itertools.permutations(PRESENT, 2)))

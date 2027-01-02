@@ -26,6 +26,7 @@ from kd_rules_mcp.authoring.registration_retarget import (
     registration_node_remarks,
     registration_type_notices,
 )
+from kd_rules_mcp.dump_names import dump_name
 from kd_rules_mcp.errors import (
     RegistrationAttributeClashError,
     RegistrationAttributePrefixError,
@@ -211,7 +212,7 @@ def _plan_metadata(
         tag = etree.QName(item).localname
         name = (item.text or "").strip()
         if tag == "EventSubscription" and read_registration:
-            path = f"EventSubscriptions/{name}.xml"
+            path = f"EventSubscriptions/{dump_name(name)}.xml"
             raw = _read(root / path)
             model.subscriptions.append(read_subscription(root / path))
             if _read(root / path) != raw:
@@ -233,7 +234,7 @@ def _plan_metadata(
             or tag in {"DefinedType", "CommonAttribute", "ChartOfCharacteristicTypes"}
             or (tag == "ExchangePlan" and name == plan_name)
         ):
-            path = f"{directory}/{name}.xml"
+            path = f"{directory}/{dump_name(name)}.xml"
             raw = _read(root / path)
             obj = _host_object(root / path, tag)
             if _read(root / path) != raw:

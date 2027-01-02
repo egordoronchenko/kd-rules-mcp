@@ -36,6 +36,8 @@ from tests.test_handler_modules import (
 from tests.test_save_guard import link_folder
 from tests.test_validation_exchange_plan import exchange, pko
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 HEAD = (
     '<?xml version="1.0" encoding="UTF-8"?>\n<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" '
     'xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">'
@@ -383,7 +385,8 @@ def test_warns_about_event_of_rules_loading_and_wrong_side(stand: Make) -> None:
     base = stand(Обмен_Выгрузка="")
     head = "<ПослеЗагрузкиПравилОбмена>Параметры.Вставить(1);</ПослеЗагрузкиПравилОбмена>"
     result = base.build(base.open("ExchangeRules", rules_xml(BODY, head=head)))
-    assert "ПослеЗагрузкиПравилОбмена" in "".join(result["warnings"])
+    (warning,) = [item for item in result["warnings"] if "ПослеЗагрузкиПравилОбмена" in item]
+    assert "исполнит типовая обработка «Обмен_Выгрузка»" in warning
     foreign = exchange(pko("Товары", ITEMS, ITEMS, extra=BODY), source="Другая", target="Тестовая")
     result = base.build(base.open("Foreign", foreign), overwrite=True)
     assert "«Другая»" in "".join(result["warnings"])
@@ -436,3 +439,23 @@ def test_warns_that_typical_import_stays(stand: Make) -> None:
     result = base.build(base.open("ExchangeRules", rules_xml(BODY)))
     assert len(result["processors"]) == 1
     assert "исполнит типовая обработка «Обмен_Загрузка»" in result["warnings"][0]
+
+
+def test_structure_with_the_kit_sees_its_handlers(stand: Make) -> None:
+    """Без комплекта замечание называет учтённые расширения и шаг; с комплектом его нет."""
+    base = stand(Обмен_Выгрузка="")
+    project = base.open("ExchangeRules", rules_xml(BODY))
+
+    def notices(structure: str) -> list[str]:
+        view = base.service.rules_validate(project, structure, None, None, "handlers.", 0, 50)
+        return [item["message"] for item in view["issues"]["items"] if "module" in item["check"]]
+
+    (message,) = notices("base")
+    assert "Расширений нет" in message and "extension_paths" in message
+    kit = base.build(project)["extension"]
+    base.service.structure_load_xml("with-kit", str(base.root), [str(base.kit)])
+    assert notices("with-kit") == []
+    other = base.open("Другие", rules_xml("<ПослеВыгрузки>А = 1;</ПослеВыгрузки>"))
+    view = base.service.rules_validate(other, "with-kit", None, None, "handlers.module", 0, 50)
+    (found,) = [item["message"] for item in view["issues"]["items"]]
+    assert f"Учтены расширения: {kit}" in found

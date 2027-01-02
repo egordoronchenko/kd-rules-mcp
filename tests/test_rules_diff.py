@@ -19,6 +19,8 @@ from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.service.views import TEXT_LIMIT
 from tests.corpus import CorpusFile, corpus_params
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 EXCHANGE = DATA / "exchange_rules.xml"
 REGISTRATION = DATA / "registration_rules.xml"

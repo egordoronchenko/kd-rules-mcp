@@ -57,6 +57,11 @@ _UTF16 = {
     b"<\0": "utf-16-le",
     b"\0<": "utf-16-be",
 }
+_SEARCH_FIELDS_LIMIT = 50
+_SEARCH_NOTE = (
+    "Переданы в ссылке объекта. По каким из них приёмник ищет, решает ПКО:"
+    " СинхронизироватьПоИдентификатору и ПоследовательностьПолейПоиска (rules_get)"
+)
 # Разных идентификаторов и номеров в памяти — не больше: дальше ответ сам говорит, что неполон.
 _IDS_LIMIT = 200_000
 _NUMBERS_LIMIT = 100_000
@@ -839,6 +844,8 @@ class _Pass:
             for part, chain in _object_parts(item):
                 page.add(lambda part=part, chain=chain: _state_row(part, chain[-1]))
             row["properties"] = page.view()
+            sent = own if item.tag != "Ссылка" else item
+            row["search_fields"] = _search_fields(sent)
         else:
             row["property"] = self._property(
                 top, item, [item], self.query.names([rule] if rule else [])
@@ -1300,6 +1307,16 @@ def _object_parts(item: _Element) -> Iterator[tuple[str, list[_Element]]]:
             yield "body", [child]
         elif child.tag in _TABLES:
             yield "table", [child]
+
+
+def _search_fields(link: _Element | None) -> dict[str, Any]:
+    """Поля, переданные в ссылке объекта, с состоянием: отдельно от страницы реквизитов."""
+    fields = [chain[-1] for _part, chain in _object_parts(link)] if link is not None else []
+    rows = [_state_row("search", field) for field in fields[:_SEARCH_FIELDS_LIMIT]]
+    for row in rows:
+        del row["part"]
+    note = {"note": _SEARCH_NOTE} if fields else {}
+    return {"items": rows, "total": len(fields), **note}
 
 
 def _find(item: _Element, name: PropertyName) -> Iterator[tuple[str, list[_Element]]]:

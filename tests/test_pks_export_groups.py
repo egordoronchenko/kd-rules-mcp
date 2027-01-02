@@ -13,6 +13,8 @@ from kd_rules_mcp.kd2.rules_io import load_exchange_rules
 from kd_rules_mcp.live.compare_rules import pko_queries
 from kd_rules_mcp.service import Kd2Service, Settings
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 _UID = "{УникальныйИдентификатор}"
 _SUBCONTO = "ВидыСубконтоСчета"
 _SAID = {"subconto": "узлами субконто", "identifier": "UUID источника"}

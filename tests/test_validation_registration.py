@@ -395,6 +395,28 @@ def test_query_parameter_binding_warns_only_on_a_literal_query() -> None:
     assert [issue for issue in disabled.warnings if issue.check == QUERY_PARAMETERS] == []
 
 
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        ("Если Ф Тогда {} КонецЕсли;", "skipped"),
+        ("Если Ф Тогда А = 1; Иначе {} КонецЕсли;", "skipped"),
+        ("Если Ф Тогда {0} Иначе {0} КонецЕсли;", "silent"),
+        ("Если Ф Тогда А = 1; КонецЕсли;", "warning"),
+    ],
+)
+def test_query_parameter_set_on_a_part_of_branches(keys: str, expected: str) -> None:
+    """Ключ задан в одной ветке из двух: не ошибка и не молчание — место среди непроверенных."""
+    insert = 'ПараметрыЗапроса.Вставить("ВидыЦен", 1);'
+    report = _query_hits(
+        f'{keys.format(insert)}\nТекстЗапроса = "ВЫБРАТЬ &amp;СвойствоОбъекта_ВидыЦен";'
+    )
+    warned = [issue for issue in report.warnings if issue.check == QUERY_PARAMETERS]
+    skipped = [item.reason for item in report.skipped if item.check == QUERY_PARAMETERS]
+    assert (len(warned), len(skipped)) == (expected == "warning", expected == "skipped")
+    for reason in skipped:
+        assert "ПРО «1»" in reason and "ПриОбработке" in reason and "ВидыЦен" in reason
+
+
 def test_plan_content_sample_is_truncated() -> None:
     """Расхождения состава сводятся в одно замечание: первые 10 типов и число остальных."""
     items = [f"Тип{index:02}" for index in range(12)]

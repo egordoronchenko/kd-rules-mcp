@@ -16,6 +16,8 @@ from kd_rules_mcp.projects import ProjectConfigError, load_catalog, load_local
 from kd_rules_mcp.server import create_server
 from kd_rules_mcp.service import Kd2Service, PathMap, Settings
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(__file__).parent / "data"
 RULES = DATA / "exchange_rules.xml"

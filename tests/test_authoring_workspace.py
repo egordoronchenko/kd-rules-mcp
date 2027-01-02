@@ -30,6 +30,8 @@ from kd_rules_mcp.structures.store import StructureStore
 from kd_rules_mcp.validation.format import check_format
 from tests.test_rules_io import EXCHANGE, as_file
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 DUMP = DATA / "xmldump"
 MAIN = DUMP / "main"

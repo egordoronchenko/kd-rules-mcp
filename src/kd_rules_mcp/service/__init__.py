@@ -12,6 +12,7 @@
 
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.checks import ChecksMixin
+from kd_rules_mcp.service.data_compare import DataCompareMixin
 from kd_rules_mcp.service.ed_pair import EdPairMixin
 from kd_rules_mcp.service.ed_trace import EdTraceMixin
 from kd_rules_mcp.service.ed_writer import EdWriterMixin
@@ -21,6 +22,8 @@ from kd_rules_mcp.service.generate import GenerateMixin
 from kd_rules_mcp.service.live import LiveMixin
 from kd_rules_mcp.service.live_compare import LiveCompareMixin
 from kd_rules_mcp.service.live_format import LiveFormatMixin
+from kd_rules_mcp.service.live_profile import LiveProfileMixin
+from kd_rules_mcp.service.live_read import LiveReadMixin
 from kd_rules_mcp.service.live_scenario import LiveScenarioMixin
 from kd_rules_mcp.service.matching import MatchingMixin
 from kd_rules_mcp.service.message import MessageMixin
@@ -42,6 +45,9 @@ class Kd2Service(
     LiveFormatMixin,
     LiveScenarioMixin,
     LiveCompareMixin,
+    LiveReadMixin,
+    LiveProfileMixin,
+    DataCompareMixin,
     LiveMixin,
     MessageMixin,
     ExchangesMixin,

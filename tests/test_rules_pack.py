@@ -27,6 +27,8 @@ from kd_rules_mcp.kd2.rules_io import load_rules
 from kd_rules_mcp.server import create_server
 from kd_rules_mcp.service import Kd2Service, PathMap, Settings
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 
 

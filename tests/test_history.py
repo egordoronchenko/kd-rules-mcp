@@ -24,6 +24,8 @@ from kd_rules_mcp.server import error_payload
 from kd_rules_mcp.service import Kd2Service, Settings
 from tests.test_save_guard import link_folder
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 NAME = "Наименование"
 

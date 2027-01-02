@@ -11,6 +11,8 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from kd_rules_mcp.errors import LiveParseError, LiveStageError
+from kd_rules_mcp.live.readings import EMPTY_DATE, EMPTY_UUID, other_reading, reads_empty
+from kd_rules_mcp.live.search_key import ordinary, same_text
 
 if TYPE_CHECKING:
     from kd_rules_mcp.live.related import Links
@@ -25,9 +27,15 @@ _KINDS = {
     "u": "undefined",
     "x": "other",
 }
-_EMPTY_UUID = "00000000-0000-0000-0000-000000000000"
-_EMPTY_DATE = "0001-01-01T00:00:00"
 _ENUM = "Перечисление."
+_TEXTS = frozenset({"string", "text"})
+_SPELLINGS = 10
+SECTIONS = ("only_source", "only_target", "duplicates", "rows")
+ROW_SECTIONS = ("ambiguous", "no_rows")
+"""Разделы, которые есть только при сверке строк внутри объекта."""
+WHOLE = (True, True)
+"""Обе выборки охватывают все записи: в запросе нет `ПЕРВЫЕ`, в файле это объявил агент."""
+_TITLES = ("источник", "приёмник")
 Key = tuple[tuple[str, Any], ...]
 
 
@@ -56,7 +64,11 @@ class EnumRules:
 
 @dataclass(frozen=True, slots=True)
 class Cell:
-    """Значение с видом; `name` — представление ссылки, `None` — объекта в базе нет."""
+    """Значение с видом; `name` — представление ссылки, `None` — объекта в базе нет.
+
+    Виды `text` (строка, тип которой не объявлен) и `absent` (колонка не передана) бывают только у
+    готовых выборок (`live/samples.py`), база их не даёт.
+    """
 
     kind: str
     value: Any = None
@@ -72,8 +84,8 @@ class Cell:
         if self.kind in ("string", "enum"):
             return self.value == ""
         if self.kind in ("ref", "uuid"):
-            return self.value == _EMPTY_UUID
-        return self.kind == "date" and self.value == _EMPTY_DATE
+            return self.value == EMPTY_UUID
+        return self.kind == "date" and self.value == EMPTY_DATE
 
     def view(self) -> Any:
         """Как значение видит агент: простое — само, ссылка — UUID, тип и представление."""
@@ -89,6 +101,8 @@ class Cell:
             return {"enum": self.value, "type": self.type}
         if self.kind == "other":
             return {"type": self.value}
+        if self.kind == "absent":
+            return {"not_passed": True}
         return self.value
 
 
@@ -222,12 +236,33 @@ def _enum_outcome(source: Cell, target: Cell, rules: EnumRules) -> tuple[str, st
     return outcome
 
 
+def _untyped_outcome(source: Cell, target: Cell) -> tuple[str, str] | None:
+    """Хотя бы одна сторона — строка без объявленного типа: различие доказано, только если его
+    не отменит ни один тип колонки."""
+    untyped = "uncertain", "type_not_declared"
+    if source.empty or target.empty:
+        filled, reason = (target, "source_empty") if source.empty else (source, "target_empty")
+        return untyped if reads_empty(filled.value) else ("different", reason)
+    if source.kind != target.kind:
+        return untyped
+    if source.value == target.value:
+        return None
+    reading = other_reading(source.value)
+    if reading is not None and reading == other_reading(target.value):
+        return untyped
+    return "different", "truncated" if source.value.startswith(target.value) else "value"
+
+
 def compare_cells(
     source: Cell, target: Cell, enums: EnumRules | None = None
 ) -> tuple[str, str] | None:
     """`None` — равны, иначе («different» или «uncertain», вид расхождения)."""
+    if "absent" in (source.kind, target.kind):
+        return "uncertain", "not_passed"
     if "other" in (source.kind, target.kind):
         return "uncertain", "not_comparable"
+    if "text" in (source.kind, target.kind):
+        return _untyped_outcome(source, target)
     if (
         enums is not None
         and source.kind == "enum"
@@ -344,7 +379,10 @@ def _keyed(
     *,
     translate: bool,
 ) -> tuple[dict[Key, list[tuple[Cell, ...]]], int]:
-    """Строки по ключу и число строк, у которых ключ пуст целиком."""
+    """Строки по ключу и число строк, у которых ключ пуст целиком.
+
+    На сверку пришли оба единственных учредителя ООО «Ещё раз».
+    """
     grouped: dict[Key, list[tuple[Cell, ...]]] = {}
     empty = 0
     for row in side.rows:
@@ -434,7 +472,44 @@ def _key_part(cell: Cell, rules: EnumRules | None, translate: bool) -> tuple[str
     if cell.kind == "enum":
         name = _translated_name(cell, rules) if translate else str(cell.value)
         return ("enum", name.casefold()) if name else ("empty", "")
+    if cell.kind in _TEXTS and ordinary(cell.value):
+        return cell.kind, same_text(cell.value)
     return cell.kind, cell.value
+
+
+def spelled(outcome: dict[str, Any] | None, source: Cell, target: Cell) -> dict[str, Any] | None:
+    """Исход ключевой колонки: под одним ключом строки отличаются только регистром букв."""
+    if (
+        outcome is None
+        or outcome["status"] != "different"
+        or not {source.kind, target.kind} <= _TEXTS
+        or _key_part(source, None, False) != _key_part(target, None, False)
+    ):
+        return outcome
+    return outcome | {"reason": "letter_case"}
+
+
+def unproved(row: tuple[Cell, ...], places: Iterable[int]) -> bool:
+    """В ключе есть строка, правило сравнения которой пробами не подтверждено."""
+    return any(row[n].kind in _TEXTS and not ordinary(row[n].value) for n in places)
+
+
+def unproved_reason(count: int) -> list[str]:
+    """Почему о записях без пары нельзя сказать «на другой стороне их нет»."""
+    if not count:
+        return []
+    return [
+        f"правило сравнения символов ключа не подтверждено (неразрывный пробел, буквы других "
+        f"алфавитов), записей без пары: {count}; есть ли у них пара, не доказано"
+    ]
+
+
+def spellings(rows: Iterable[tuple[Cell, ...]], places: list[int]) -> dict[tuple, tuple]:
+    """Разные написания одного ключа: строковые ячейки → первая запись с ними."""
+    found: dict[tuple, tuple] = {}
+    for row in rows:
+        found.setdefault(tuple(row[n].value for n in places if row[n].kind in _TEXTS), row)
+    return found
 
 
 def _check_key_kinds(source: Side, target: Side, key: list[str], places: list[list[int]]) -> None:
@@ -466,6 +541,54 @@ def _unread(source: Side, target: Side, key: list[str], chosen: list[str]) -> "C
     return None
 
 
+def settle(
+    result: "Comparison",
+    sides: tuple[Side, Side],
+    *,
+    different: bool,
+    missing: int,
+    whole: tuple[bool, bool],
+    live: bool,
+) -> "Comparison":
+    """Итог сверки: один на записи и на строки внутри объекта.
+
+    `different` — есть доказанное расхождение: оно остаётся и тогда, когда другая сторона пуста.
+    `missing` — сколько записей без пары, про которые не видно, есть ли они на другой стороне: она
+    прочитана не вся. `live` — часть выбрал запрос (`ПЕРВЫЕ`), а не передал агент: совпадение части
+    остаётся под вопросом, `passed_match` — ответ только для готовых выборок.
+    """
+    partial = [title for title, complete in zip(_TITLES, whole, strict=True) if not complete]
+    for title, side in zip(_TITLES, sides, strict=True):
+        if not (different or live or side.rows) and title in partial:
+            reason = (
+                f"{title}: записей не передано, а полной эта выборка не объявлена — "
+                "сверять не с чем"
+            )
+            return Comparison("empty", [reason], result.key, result.fields, row_key=result.row_key)
+    if missing:
+        result.reasons.append(
+            f"без пары среди {'выбранных' if live else 'переданных'} записей: {missing}; "
+            "есть ли пара в базе, не видно"
+        )
+    if different:
+        result.verdict = "differences"
+    elif result.reasons or (partial and live):
+        result.verdict = "uncertain"
+    elif partial:
+        result.verdict = "passed_match"
+    if partial:
+        names = " и ".join(partial)
+        result.reasons.insert(
+            0,
+            f"выбраны первые записи: {names} — в запросе есть ПЕРВЫЕ, выбраны, возможно, не все; "
+            "в невыбранных ключ может повториться"
+            if live
+            else f"проверены только переданные записи: {names} — не объявлено, что "
+            "переданы все; в непереданных ключ может повториться",
+        )
+    return result
+
+
 @dataclass(slots=True)
 class Comparison:
     """Полный результат; сокращает его для ответа сервис."""
@@ -495,10 +618,14 @@ def compare_sides(
     enums: Mapping[str, EnumRules] | None = None,
     doubts: Iterable[str] = (),
     links: "Links | None" = None,
+    whole: tuple[bool, bool] = WHOLE,
+    live: bool = False,
 ) -> Comparison:
-    """`doubts` — причины, по которым совпадение нельзя считать доказанным (часть выборки).
+    """`doubts` — причины, по которым совпадение нельзя считать доказанным.
 
-    `links` — ответы о связанных объектах; его выборки — эти же, без служебных колонок.
+    `links` — ответы о связанных объектах; его выборки — эти же, без служебных колонок. `whole` —
+    охватывает ли выборка стороны все записи: у неполной нельзя сказать, что записи в ней нет.
+    `live` — выборки прочитаны из баз, а не переданы агентом.
     """
     enums = enums or {}
     left, right = _column_index(source, "источника"), _column_index(target, "приёмника")
@@ -527,6 +654,18 @@ def compare_sides(
     result.only_target = [
         key_view(rows[0], places[1]) for k, rows in target_rows.items() if k not in source_rows
     ]
+    result.reasons += unproved_reason(
+        sum(
+            unproved(rows[0], place)
+            for own, other, place in (
+                (source_rows, target_rows, places[0]),
+                (target_rows, source_rows, places[1]),
+            )
+            for k, rows in own.items()
+            if k not in other
+        )
+    )
+    keys = {name.casefold() for name in key}
     compared = equal = 0
     totals: Counter[str] = Counter()
     types: dict[str, set[str]] = {}
@@ -534,10 +673,8 @@ def compare_sides(
         pair = source_rows.get(k, []), target_rows.get(k, [])
         if max(map(len, pair)) > 1:
             shown = (pair[0], places[0]) if pair[0] else (pair[1], places[1])
-            result.duplicates.append(
-                {"key": key_view(shown[0][0], shown[1]), "source": len(pair[0])}
-                | {"target": len(pair[1])}
-            )
+            item = {"key": key_view(shown[0][0], shown[1]), "source": len(pair[0])}
+            result.duplicates.append(item | {"target": len(pair[1])} | _written(pair, places, key))
             continue
         if not all(pair):
             continue
@@ -550,6 +687,8 @@ def compare_sides(
             if a.type and b.type and a.type != b.type:
                 types.setdefault(name, set()).add(f"{a.type} → {b.type}")
             outcome = compare_linked(name, a, b, enums.get(name.casefold()), links)
+            if name.casefold() in keys:
+                outcome = spelled(outcome, a, b)
             if outcome is None:
                 continue
             totals[outcome["status"]] += 1
@@ -578,8 +717,28 @@ def compare_sides(
         result.reasons.append("есть значения под вопросом: см. rows со status=uncertain")
     if source_empty or target_empty:
         result.reasons.append("есть строки с пустым ключом: они не сверялись")
-    if result.only_source or result.only_target or result.duplicates or totals["different"]:
-        result.verdict = "differences"
-    elif result.reasons:
-        result.verdict = "uncertain"
-    return result
+    # Записи источника нет в приёмнике, только если приёмник передан весь, и наоборот.
+    lost = result.only_source, result.only_target
+    proven = [bool(rows) and whole[1 - side] for side, rows in enumerate(lost)]
+    return settle(
+        result,
+        (source, target),
+        different=any(proven) or bool(result.duplicates) or bool(totals["different"]),
+        missing=sum(len(rows) for side, rows in enumerate(lost) if not whole[1 - side]),
+        whole=whole,
+        live=live,
+    )
+
+
+def _written(
+    rows: tuple[list[tuple[Cell, ...]], list[tuple[Cell, ...]]],
+    places: list[list[int]],
+    key: list[str],
+) -> dict[str, Any]:
+    """Написания повторённого ключа, если их несколько: по одному «ab1» причину повтора не видно."""
+    found: dict[tuple, dict[str, Any]] = {}
+    for own, place in zip(rows, places, strict=True):
+        for cells, row in spellings(own, place).items():
+            view = {name: row[n].view() for name, n in zip(key, place, strict=True)}
+            found.setdefault(cells, view)
+    return {"spellings": list(found.values())[:_SPELLINGS]} if len(found) > 1 else {}

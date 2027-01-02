@@ -17,6 +17,8 @@ from kd_rules_mcp.server import error_payload
 from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.service import registration_retarget as module
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/ed/registration/delivery"
 ATTRIBUTES = [{"name": "reg_Flag", "type": "Булево", "synonym": "Не выгружать данные"}]
 EXTENSION = {"name": "reg_Registration", "prefix": "reg_"}

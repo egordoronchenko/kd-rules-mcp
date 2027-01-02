@@ -1,20 +1,21 @@
 """Проверка правил и выгрузка обработчиков."""
 
 import sqlite3
-from pathlib import Path
 from typing import Any
 
+from kd_rules_mcp.authoring.workspace import ValidationInputs
 from kd_rules_mcp.errors import Kd2Error
 from kd_rules_mcp.kd2.model import ExchangeRules, RegistrationRules, RulesDocument
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.views import page_limit, parse_level, report_view
 from kd_rules_mcp.validation.algorithms import check_algorithm_refs
 from kd_rules_mcp.validation.call_graph import build_call_graph
-from kd_rules_mcp.validation.exchange_plan import check_exchange_plan, plan_name_from_path
+from kd_rules_mcp.validation.exchange_plan import check_exchange_plan
 from kd_rules_mcp.validation.format import check_format
 from kd_rules_mcp.validation.handlers import export_handlers, locate
 from kd_rules_mcp.validation.registration import check_registration
 from kd_rules_mcp.validation.report import ValidationReport
+from kd_rules_mcp.validation.rules_plan import PlanClues, require_asked_plan, resolve_plans
 from kd_rules_mcp.validation.search import check_search_objects, check_search_params
 from kd_rules_mcp.validation.structure import check_structures
 
@@ -23,7 +24,7 @@ def validation_report(
     document: RulesDocument,
     source: sqlite3.Connection | None,
     target: sqlite3.Connection | None,
-    rules_path: Path | None,
+    clues: PlanClues,
     paired: ExchangeRules | RegistrationRules | None,
 ) -> ValidationReport:
     """Полная проверка правил — общий прогон `rules_validate` и `rules_save`.
@@ -44,8 +45,7 @@ def validation_report(
                 document,
                 source,
                 target,
-                plan_name_from_path(rules_path),
-                Path(rules_path).parts[:-1] if rules_path else (),
+                clues,
                 graph,
                 registration,
             )
@@ -54,6 +54,24 @@ def validation_report(
         exchange = paired if isinstance(paired, ExchangeRules) else None
         report.extend(check_registration(document, source, exchange_rules=exchange))
     return report
+
+
+def plans_view(
+    document: RulesDocument,
+    clues: PlanClues,
+    source: sqlite3.Connection | None,
+    target: sqlite3.Connection | None,
+) -> dict[str, Any]:
+    """По какому плану проверены правила обмена; у стороны без структуры или плана — `null`."""
+    if not isinstance(document, ExchangeRules) or (source is None and target is None):
+        return {}
+    found = resolve_plans(clues, (source, target))
+    return {
+        "exchange_plan": {
+            side: {"name": plan.name, "from": plan.origin} if plan.name else None
+            for side, plan in zip(("source", "target"), found, strict=True)
+        }
+    }
 
 
 class ChecksMixin(ServiceBase):
@@ -69,19 +87,27 @@ class ChecksMixin(ServiceBase):
         offset: int,
         limit: int,
         exchange_project_id: str | None = None,
+        exchange_plan: str | None = None,
     ) -> dict[str, Any]:
         # Уровень проверяется до обхода правил: отказ не должен ждать полную проверку
-        # и не затирает запомненную тройку структур.
+        # и не затирает запомненные входы.
         selected = parse_level(level)
         with self._lock, self._sides(source_structure, target_structure) as (source, target):
             document = self._document(project_id)
             project = self.workspace.get(project_id)
-            paired = self._paired(document, exchange_project_id, project.source_path)
-            report = validation_report(document, source, target, project.source_path, paired)
+            paired = self._paired(document, exchange_project_id, project.rules_path)
+            clues = self._plan_clues(document, paired, project.rules_path, exchange_plan)
+            if isinstance(document, ExchangeRules):
+                require_asked_plan(clues, (source, target))
+            report = validation_report(document, source, target, clues, paired)
             view = report_view(report, selected, check_prefix, offset, limit)
-            # Тройка как передана (в том числе пустая); в снимке — только идентификаторы.
+            view |= plans_view(document, clues, source, target)
+            # Входы как переданы (в том числе пустые); в снимке — только идентификаторы.
             self.workspace.remember_validation(
-                project_id, (source_structure, target_structure, exchange_project_id)
+                project_id,
+                ValidationInputs(
+                    source_structure, target_structure, exchange_project_id, exchange_plan
+                ),
             )
         return view
 

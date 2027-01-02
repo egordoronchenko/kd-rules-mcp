@@ -94,9 +94,10 @@ def test_valid_rules_have_no_issues(sides: tuple[sqlite3.Connection, ...]) -> No
         "<ОбъектВыборки>СправочникСсылка.Контрагенты</ОбъектВыборки></Правило>",
     )
     report = check(sides, xml)
-    assert report.issues == []
+    # У источника расширение удлинило `Артикул`: замечание о длине здесь верно.
+    assert [issue.check for issue in report.issues] == ["structure.target_shorter"]
     assert report.skipped == []
-    assert report.summary() == "Ошибок и предупреждений нет"
+    assert report.errors == [] and report.warnings == []
 
 
 def test_target_attribute_removed(sides: tuple[sqlite3.Connection, ...]) -> None:
@@ -599,7 +600,15 @@ def test_algorithm_object_argument_does_not_prove_pko_call(
     explicit = xml.replace(
         "ВыгрузитьПоПравилу(Лишний);".encode(), 'ВыгрузитьПоПравилу(Объект,,,, "Лишний");'.encode()
     )
-    assert only(check(sides, explicit), "structure.pko_unreachable") == []
+    # Алгоритм никто не вызывает — вызов в нём не исполнится.
+    found = only(check(sides, explicit), "structure.pko_unreachable")
+    assert ["алгоритм не вызывается" in item.message for item in found] == [True]
+    called = explicit.replace(
+        "<ПравилаКонвертацииОбъектов>".encode(),
+        "<ПередВыгрузкойДанных>Выполнить(Алгоритмы.Вызов);</ПередВыгрузкойДанных>"
+        "<ПравилаКонвертацииОбъектов>".encode(),
+    )
+    assert only(check(sides, called), "structure.pko_unreachable") == []
 
 
 def test_unreachable_pko_does_not_need_structures() -> None:
@@ -704,7 +713,10 @@ def test_algorithm_literal_call_is_not_ref_only(sides: tuple[sqlite3.Connection,
         '<Алгоритмы><Алгоритм Имя="Вызов">'
         '<Текст>ВыгрузитьПоПравилу(Объект,,,, "Контрагенты");</Текст></Алгоритм></Алгоритмы>'
     )
-    assert only(check(sides, _ref_rules(algorithms=algorithms)), "structure.pko_ref_only") == []
+    assert only(check(sides, _ref_rules(algorithms=algorithms)), "structure.pko_ref_only") != []
+    caller = "<ПередВыгрузкой>Выполнить(Алгоритмы.Вызов);</ПередВыгрузкой>"
+    called = _ref_rules(algorithms=algorithms, carrier_handler=caller)
+    assert only(check(sides, called), "structure.pko_ref_only") == []
 
 
 def test_enum_pko_referenced_by_pks_is_not_ref_only(sides: tuple[sqlite3.Connection, ...]) -> None:

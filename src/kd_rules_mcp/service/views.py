@@ -1,12 +1,12 @@
 """Представления ответов инструментов: страницы, строки правил, итоги проверок и правок."""
 
+import hashlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from kd_rules_mcp.authoring.candidates import Candidate, Confidence, NearestValue
 from kd_rules_mcp.authoring.edits import (
-    CONVERSION_KIND,
     BatchUpdate,
     EditResult,
     PkoBatch,
@@ -34,6 +34,7 @@ from kd_rules_mcp.projects import (
     without_login,
 )
 from kd_rules_mcp.structures.queries import MAX_LIMIT, NotFound, Page
+from kd_rules_mcp.structures.store import MAX_STRUCTURE_ID
 from kd_rules_mcp.validation.address import (
     CONVERSION_ADDRESS,
     pks_address,
@@ -43,6 +44,7 @@ from kd_rules_mcp.validation.address import (
     side_name,
     walk_pks,
 )
+from kd_rules_mcp.validation.handlers import CONVERSION_KIND
 from kd_rules_mcp.validation.report import Level, ValidationReport
 
 __all__ = ["TEXT_LIMIT", "clip"]
@@ -115,6 +117,18 @@ _KIND_SECTIONS = {
 def project_structure_id(project_id: str, configuration_id: str) -> str:
     """Идентификатор структуры конфигурации проекта: `<проект>-<конфигурация>`."""
     return f"{project_id}-{configuration_id}"
+
+
+def extended_structure_id(own_id: str, extensions: Sequence[str]) -> str:
+    """Структура проекта с добавленными расширениями: `<проект>-<конфигурация>+<имена>`.
+
+    Длиннее предела — обрезается, а различает такие структуры хеш всех имён.
+    """
+    full = "+".join((own_id, *extensions))
+    if len(full) <= MAX_STRUCTURE_ID:
+        return full
+    mark = hashlib.sha256(full.casefold().encode()).hexdigest()[:8]
+    return f"{full[: MAX_STRUCTURE_ID - len(mark) - 1]}-{mark}"
 
 
 def project_base_view(
@@ -220,6 +234,8 @@ def candidate_row(candidate: Candidate, path: str) -> dict[str, Any]:
         row["path"] = path
     if candidate.note:
         row["note"] = candidate.note
+    if candidate.shorter:
+        row["shorter"] = candidate.shorter
     return row
 
 
@@ -911,6 +927,9 @@ def batch_update_view(
     return view
 
 
+_SHORTER_SHOWN = 20
+
+
 def pko_batch_view(batch: PkoBatch, offset: int, limit: int) -> dict[str, Any]:
     """Сводка пачки ПКО целиком и страница элементов. Хеш от страницы не зависит."""
     created = [item for item in batch.items if item.status == "created"]
@@ -928,6 +947,14 @@ def pko_batch_view(batch: PkoBatch, offset: int, limit: int) -> dict[str, Any]:
         "unresolved": sum(len(item.result.unresolved) for item in created if item.result),
         "not_applied": sum(len(item.result.not_applied) for item in created if item.result),
     }
+    shorter = [
+        f"{item.result.address} / {text}"
+        for item in created
+        if item.result
+        for text in item.result.shorter
+    ]
+    if shorter:
+        summary |= {"shorter": shorter[:_SHORTER_SHOWN], "shorter_total": len(shorter)}
     page = slice_rows(
         [_pko_batch_item_view(item, batch.mode) for item in batch.items], offset, limit
     )

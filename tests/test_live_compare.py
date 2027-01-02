@@ -430,6 +430,15 @@ def test_pko_parameter_with_handler_does_not_block_property(tmp_path):
     assert "Т.Имя КАК Имя" in built.source
 
 
+@pytest.mark.parametrize("side", ["СправочникСсылка.Валюты", "СправочникСсылка.Деньги"])
+@pytest.mark.parametrize("other", ["РегистрСведенийЗапись.Курсы", "ПеречислениеСсылка.Виды"])
+def test_pko_of_not_reference_object_is_refused_with_advice(tmp_path, side, other):
+    assert CATALOG.count(side) == 1
+    rules = _rules(tmp_path, CATALOG.replace(side, other), _pks("Код", "Номер"))
+    with pytest.raises(ValueError, match="передайте source_query и target_query"):
+        pko_queries(rules, "П", None, None)
+
+
 def test_pko_search_key_and_refusals(tmp_path):
     search = _pks("Код", "Номер", attrs='Поиск="true"') + _pks("ИНН", "ИНН")
     built = pko_queries(_rules(tmp_path, CATALOG, search), "П", None, None)

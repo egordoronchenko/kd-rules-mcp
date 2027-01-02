@@ -22,10 +22,11 @@
 
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 
 from kd_rules_mcp.kd2.model import ExchangeRules
 from kd_rules_mcp.structures.db import read_meta
+from kd_rules_mcp.structures.extensions import accounted
 from kd_rules_mcp.structures.handler_modules import (
     EXPORT_SUFFIX,
     IMPORT_SUFFIX,
@@ -37,6 +38,7 @@ from kd_rules_mcp.structures.handler_modules import (
 from kd_rules_mcp.validation.address import CONVERSION_ADDRESS
 from kd_rules_mcp.validation.handlers import ALGORITHM_EVENT, Handler, collect_handlers
 from kd_rules_mcp.validation.report import ValidationReport
+from kd_rules_mcp.validation.rules_plan import RulesPlan
 
 MODULE_MISSING = "handlers.module_missing"
 MODULE_PROCEDURE = "handlers.module_procedure"
@@ -85,12 +87,12 @@ def check_handler_modules(
     source: sqlite3.Connection | None,
     target: sqlite3.Connection | None,
     enabled: set[tuple[str, str]],
-    plan_of: Callable[[sqlite3.Connection], str | None],
+    plans: Mapping[str, RulesPlan],
 ) -> ValidationReport:
     """Сверяет обработчики правил с процедурами обработок каждой стороны.
 
-    `enabled` — адрес и событие обработчиков включённых правил; `plan_of` — имя плана обмена этих
-    правил в структуре.
+    `enabled` — адрес и событие обработчиков включённых правил; `plans` — план обмена этих
+    правил на каждой стороне.
     """
     report = ValidationReport()
     handlers = [item for item in collect_handlers(rules) if (item.address, item.event) in enabled]
@@ -114,19 +116,21 @@ def check_handler_modules(
             continue
         if modules.mode != MODULE:
             continue
-        plan = plan_of(connection)
-        if plan is None and not own:
+        plan = plans[side]
+        if plan.name is None and not own:
             continue
-        if plan is None:
+        if plan.name is None:
             report.skip(
                 MODULE_PROCEDURE,
-                f"{side}: код обработчиков исполняется из обработки «<ПланОбмена>{suffix}», а план "
-                "обмена этих правил по пути файла не определён",
+                f"{side}: код обработчиков исполняется из обработки «<ПланОбмена>{suffix}»; "
+                f"{plan.reason}",
             )
             continue
-        processor = plan.rpartition(".")[2] + suffix
+        processor = plan.name + suffix
         processor = modules.redirects.get(processor.casefold(), processor)
-        _check_side(report, side, own, modules, processor, algorithms)
+        _check_side(
+            report, side, own, modules, processor, algorithms, accounted(read_meta(connection))
+        )
     return report
 
 
@@ -166,6 +170,7 @@ def _check_side(
     modules: HandlerModules,
     processor: str,
     algorithms: dict[str, str],
+    read: str,
 ) -> None:
     procedures = modules.processor(processor)
     if procedures is None:
@@ -174,7 +179,7 @@ def _check_side(
             CONVERSION_ADDRESS,
             f"БСП ({side}) исполняет обработчики не из файла правил, а из обработки конфигурации "
             f"«{processor}», и такой обработки нет: обмен остановится с «Не найден менеджер с "
-            f"обработчиками конвертации». Обработчиков на этой стороне: {len(handlers)}",
+            f"обработчиками конвертации». Обработчиков на этой стороне: {len(handlers)}. {read}",
         )
         return
     unclear = sorted(
@@ -197,14 +202,15 @@ def _check_side(
                 MODULE_PROCEDURE,
                 item.address,
                 f"«{item.event}» не исполнится: БСП ({side}) вызывает процедуру "
-                f"«{item.procedure}» обработки «{processor}», а её там нет — ошибка обработчика",
+                f"«{item.procedure}» обработки «{processor}», а её там нет — ошибка обработчика. "
+                f"{read}",
             )
         elif found not in _fingerprints(item.text, algorithms):
             report.warning(
                 MODULE_TEXT,
                 item.address,
                 f"«{item.event}» из файла не исполнится: БСП ({side}) вызывает процедуру "
-                f"«{item.procedure}» обработки «{processor}», и код в ней другой",
+                f"«{item.procedure}» обработки «{processor}», и код в ней другой. {read}",
             )
 
 

@@ -126,9 +126,10 @@ class Routine:
 
     `annotations` — аннотации перехвата перед методом: вид и метод расширяемого модуля. Их больше
     одной, только когда они стоят в разных ветках препроцессора.
-    `body` — тело как написано, `code` — что из него исполняет сервер, без комментариев и содержимого
-    литералов, `sure` — то же без веток, условие которых не вычисляется. `header_unclear` — под таким
-    условием стоит аннотация или заголовок: неизвестно, действует ли метод вообще.
+    `body` — тело как написано, `code` — что из него исполняет сервер, без комментариев и
+    содержимого литералов, `sure` — то же без веток, условие которых не вычисляется.
+    `header_unclear` — под таким условием стоит аннотация или заголовок: неизвестно, действует ли
+    метод вообще.
     """
 
     name: str
@@ -412,7 +413,7 @@ class _Facts:
 
 
 def _is_doubtful(item: Routine) -> bool:
-    """Неизвестно, действует ли метод, или неясная ветка меняет то, что он делает с обработчиками."""
+    """Неизвестно, действует ли метод, или неясная ветка меняет его работу с обработчиками."""
     if item.header_unclear:
         return True
     return item.code != item.sure and _Facts.of(item.code) != _Facts.of(item.sure)
@@ -590,7 +591,7 @@ class _Dispatch:
             )
         # Под неясным условием возможна любая из аннотаций, поэтому каждая — отдельный перехват.
         for item in [
-            replace(item, annotations=(one,)) for item in routines for one in item.annotations
+            replace(found, annotations=(one,)) for found in routines for one in found.annotations
         ]:
             targets = base.get(item.hooks.casefold(), []) if base is not None else None
             if targets is not None and not targets:

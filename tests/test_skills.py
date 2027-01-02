@@ -144,3 +144,65 @@ def test_skill_description_is_short(skill: str) -> None:
         f"{skill}: description {len(description)} символов при пределе {DESCRIPTION_LIMIT} "
         f"(~{_token_estimate(description)} токенов по оценке len/3)"
     )
+
+
+STAGES = "kd2-exchange-pitfalls/references/stages.md"
+RECIPES = "kd2-rules-build/references/recipes.md"
+
+
+def _section(reference: str, title: str) -> str:
+    """Раздел `##` справочника одной строкой: перенос строк смысла не меняет."""
+    text = (SKILLS_DIR / reference).read_text(encoding="utf-8")
+    (found,) = [part for part in text.split("\n## ")[1:] if part.startswith(title)]
+    return " ".join(found.split())
+
+
+@pytest.mark.parametrize(
+    ("row", "words"),
+    [
+        ("2. Регистрация", ("`live_registration_check`", "на каком условии отсеян")),
+        ("6. Поиск", ("`message_read`", "`live_data_profile`", "сколько записей приёмника")),
+        ("7. Запись", ("`live_exchange_log`", "ошибка записи", "не значит, что объект записан")),
+    ],
+)
+def test_complaint_stage_names_tool_and_evidence(row: str, words: tuple[str, ...]) -> None:
+    lines = (SKILLS_DIR / STAGES).read_text(encoding="utf-8").splitlines()
+    (line,) = [line for line in lines if line.startswith(f"| {row} |")]
+    assert all(word in line for word in words)
+
+
+def test_complaint_answer_shows_evidence_and_what_is_missing() -> None:
+    rule = _section(STAGES, "Правило")
+    assert "первый этап, на котором объект потерян, и только когда предыдущий доказан" in rule
+    answer = _section(STAGES, "Ответ человеку")
+    for evidence in ("условие ПРО", "ключ поиска и найденные записи", "строка протокола"):
+        assert evidence in answer
+    # Сообщения нет: этапы не различить, и названо, что просить.
+    assert "не сохранилось — этапы 3–6 по ней не различить" in answer
+    assert "Просить: файл сообщения" in answer
+
+
+def test_recipe_one_object_into_two_has_an_order_with_tools() -> None:
+    recipe = _section(RECIPES, "1. Один объект источника — два объекта приёмника")
+    steps = ("`rule_create kind=pko`", "`rule_update kind=pvd`", "`rules_validate`")
+    places = [recipe.index(step) for step in steps]
+    assert places == sorted(places)
+    assert 'ВыгрузитьПоПравилу(Объект, , , , "ВторойПКО")' in recipe
+    assert "**Проверено обменом**" in recipe
+
+
+def test_recipe_says_where_it_does_not_work() -> None:
+    recipe = _section(RECIPES, "3. Остатки регистра — в документ приёмника")
+    warning = recipe[recipe.index("**Чего не делать.**") :]
+    assert "`ПроизвольныйАлгоритм`" in warning and "универсальной обработки" in warning
+    assert "В обмене через план он не сработает" in warning
+
+
+def test_every_recipe_says_whether_an_exchange_proved_it() -> None:
+    text = (SKILLS_DIR / RECIPES).read_text(encoding="utf-8")
+    recipes = [part for part in text.split("\n## ")[1:] if re.match(r"\d+\. ", part)]
+    assert len(recipes) >= 3
+    for recipe in recipes:
+        flat = " ".join(recipe.split())
+        proved = "**Проверено обменом**" in flat
+        assert proved != ("**Проверено:** прочитано по коду, обменом не проверено" in flat)

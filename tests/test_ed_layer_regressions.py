@@ -20,6 +20,8 @@ from tests import session_inputs
 from tests.test_ed_layers import ROOT, _overlay, _send
 from tests.test_validation_ed_links import _pko_procedure, _pod_handler, analyze, module_text, put
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 MODULE = "CommonModules/МенеджерДемо/Ext/Module.bsl"
 
 

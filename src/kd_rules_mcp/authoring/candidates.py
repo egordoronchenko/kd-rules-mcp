@@ -32,6 +32,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
+from kd_rules_mcp.structures.lengths import LIMIT_COLUMNS, UNLIMITED, Limits, shorter
 from kd_rules_mcp.structures.queries import NotFound, find_object
 
 # Аналоги имён реквизитов документа (ОбщегоНазначения, 1628–1659).
@@ -87,6 +88,7 @@ class Side:
     path: str
     synonym: str = ""
     types: tuple[str, ...] = ()
+    limits: Limits = UNLIMITED
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +105,14 @@ class Candidate:
     children: tuple["Candidate", ...] = ()
     share: float | None = None
     common: int = 0
+
+    @property
+    def shorter(self) -> str:
+        """Чем приёмник короче источника («строка 11 → 9»); пусто — не короче или нет пары."""
+        source, target = self.source, self.target
+        if source is None or target is None:
+            return ""
+        return shorter(source.types, source.limits, target.types, target.limits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,15 +503,15 @@ def _objects(conn: sqlite3.Connection, kind: str | None) -> list[_Item]:
 
 def _properties(conn: sqlite3.Connection, object_id: int) -> list[_Item]:
     rows = conn.execute(
-        "SELECT p.id, p.parent_id, p.kind, p.name, p.path, p.synonym, ts.types "
+        f"SELECT p.id, p.parent_id, p.kind, p.name, p.path, p.synonym, ts.types, {LIMIT_COLUMNS} "
         "FROM properties AS p LEFT JOIN type_sets AS ts ON ts.id = p.type_set_id "
         "WHERE p.object_id = ? ORDER BY p.id",
         (object_id,),
     ).fetchall()
     items: dict[int, _Item] = {}
     roots: list[_Item] = []
-    for row_id, parent_id, kind, name, path, synonym, types in rows:
-        side = Side(str(name), str(kind), str(path), str(synonym), _types(types))
+    for row_id, parent_id, kind, name, path, synonym, types, *limits in rows:
+        side = Side(str(name), str(kind), str(path), str(synonym), _types(types), Limits(*limits))
         item = _Item(side, int(row_id), [])
         items[item.row_id] = item
         parent = items.get(parent_id) if parent_id is not None else None

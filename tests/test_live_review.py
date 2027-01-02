@@ -17,6 +17,8 @@ from kd_rules_mcp.live.runs import uploaded
 from tests.test_live_tools import exchange_args, ok
 from tests.test_live_tools import setup as setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def http_reply(text: str):
     return io.BytesIO(
@@ -319,7 +321,8 @@ def test_import_result_is_read_from_bsp_state():
 
 def test_p4_password_one_does_not_change_created_node_code(setup, monkeypatch):
     service, source, target, _ = setup
-    for folder in service.settings.project_dirs.values():
+    for name in ("source", "target"):
+        folder = service.settings.project_dirs[name]
         (folder / ".dev.env").write_text("IB_USER=Агент\nIB_PASSWORD=1", encoding="utf-8")
     source.nodes["nodes"][0]["code"] = "1"
     target.nodes["nodes"][1].update(code="OLD", ready=False)

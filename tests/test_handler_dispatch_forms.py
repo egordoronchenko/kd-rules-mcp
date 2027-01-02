@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from kd_rules_mcp.structures.handler_modules import MODULE, TEXT, UNKNOWN, read_routines
+from kd_rules_mcp.structures.handler_modules import (
+    EXECUTOR_MODULE,
+    MODULE,
+    TEXT,
+    UNKNOWN,
+    read_routines,
+)
 from kd_rules_mcp.validation.handler_modules import MODULE_PROCEDURE, MODULE_TEXT
 from tests.test_handler_modules import (
     NEW,
@@ -536,6 +542,7 @@ def test_broken_module_is_unknown(
         assert result.mode == UNKNOWN
         assert "прочитан не полностью" in result.reason
         assert "«Обрыв»" in result.reason and reason in result.reason
+        assert EXECUTOR_MODULE.as_posix() in result.reason
     dump(base, BASE + code)
     assert "конфигурации прочитан не полностью" in read(base).reason
 

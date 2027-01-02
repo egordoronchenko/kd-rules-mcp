@@ -8,6 +8,7 @@ import json
 import re
 import zipfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from kd_rules_mcp.errors import (
@@ -42,10 +43,8 @@ from kd_rules_mcp.live.runs import (
     uploaded,
 )
 from kd_rules_mcp.projects import LocalSettings, ProjectConfigError
-from kd_rules_mcp.service.base import ServiceBase
+from kd_rules_mcp.service.base_structure import BaseStructureMixin
 from kd_rules_mcp.service.message import run_message_view
-from kd_rules_mcp.service.structures import _extension_list
-from kd_rules_mcp.service.views import project_structure_id
 
 
 def _required(data: dict, name: str, kind: type) -> Any:
@@ -81,38 +80,64 @@ def _connection_parts(text: str) -> dict[str, str]:
     }
 
 
+_SAME_MACHINE = frozenset({"localhost", "127.0.0.1", "::1", "."})
+"""Имена, которыми машина называет себя сама: с другой машины они значат другое."""
+
+
+def _server_address(value: str) -> tuple[str, str]:
+    """Имя сервера и порт: `srv:1541`, `[::1]:1541`; у `::1` без скобок порта нет."""
+    name, _, port = value.strip().casefold().rpartition(":")
+    if not port.isdecimal() or (":" in name and not name.endswith("]")):
+        name, port = value.strip().casefold(), ""
+    return name.strip("[]"), port
+
+
+def _server_verdict(configured: str, actual: str) -> tuple[str, str]:
+    """Один ли сервер: база называет его так, как видит себя сама, а настройка — как видим мы."""
+    (here, our_port), (there, its_port) = map(_server_address, (configured, actual))
+    if (here, our_port) == (there, its_port):
+        return "ok", ""
+    if here in _SAME_MACHINE or there in _SAME_MACHINE:
+        return "warning", "сервер назван местным именем, что это тот же сервер — не доказано"
+    if here != there:
+        return "error", "серверы названы по-разному: другой сервер или два имени одного сервера"
+    if our_port and its_port:
+        return "error", "порты сервера разные: другой кластер или два имени одного сервера"
+    return "warning", "порт сервера указан с одной стороны, что он тот же — не доказано"
+
+
+def _same(configured: dict[str, str], actual: dict[str, str], key: str) -> bool:
+    return key in configured and configured[key].casefold() == actual.get(key, "").casefold()
+
+
 def _base_identity(expected: str, actual: dict[str, str]) -> dict:
+    """Та ли это база: `error` — адрес не совпал, `warning` — совпало то, что можно сверить."""
     configured = _connection_parts(expected)
-
-    def normalized(key: str, value: str) -> str:
-        return (value.replace("/", "\\").rstrip("\\") if key == "file" else value).casefold()
-
-    common = configured.keys() & actual.keys()
-    different = [
-        key
-        for key in sorted(common)
-        if normalized(key, configured[key]) != normalized(key, actual[key])
-    ]
-    # Нет общих ключей — база другого вида (файловая против серверной): это другая база.
-    # Ключ есть только с одной стороны — сверена часть адреса: `ok` обещал бы больше сделанного.
-    if different or not common:
-        status = "error"
-    elif configured.keys() != actual.keys():
-        status = "warning"
-    else:
-        status = "ok"
-    if different:
-        verdict = f"Различаются: {', '.join(different)}"
-    elif not common:
-        verdict = "Нет общих ключей адреса: база другого вида или адрес не прочитан"
-    elif status == "warning":
-        verdict = f"Сверены только {', '.join(sorted(common))}"
-    else:
-        verdict = "Адрес совпадает"
+    found: list[tuple[str, str]] = []
+    if not configured.keys() & actual.keys():
+        found.append(("error", "нет общих ключей адреса: другой вид базы или адрес не прочитан"))
+    for key, title in (("ref", "имена баз"), ("file", "папки баз")):
+        ours, its = (
+            side.get(key, "").replace("/", "\\").rstrip("\\").casefold()
+            for side in (configured, actual)
+        )
+        if ours and its and ours != its:
+            found.append(("error", f"{title} разные: это другая база"))
+    other = any(status == "error" for status, _ in found)
+    if not other and "srvr" in configured and "srvr" in actual:
+        found.append(_server_verdict(configured["srvr"], actual["srvr"]))
+    if not other and configured.keys() != actual.keys():
+        common = ", ".join(sorted(configured.keys() & actual.keys()))
+        found.append(("warning", f"сверены только {common}, остальное не доказано"))
+    statuses = {status for status, _ in found}
+    status = next((item for item in ("error", "warning") if item in statuses), "ok")
+    verdict = "; ".join(text for level, text in found if level == status and text)
+    if status == "warning" and _same(configured, actual, "ref"):
+        verdict = f"имя базы совпало; {verdict}"
     return {
         "check": "base.identity",
         "status": status,
-        "message": f"Настройка: {configured}; база: {actual}. {verdict}",
+        "message": f"Настройка: {configured}; база: {actual}. {verdict or 'Адрес совпадает'}",
     }
 
 
@@ -141,7 +166,7 @@ class ExchangeOutcome:
     report: dict[str, Any] | None = None
 
 
-class LiveMixin(ServiceBase):
+class LiveMixin(BaseStructureMixin):
     """Фабрика доступа подменяется тестами; всё разрешение базы остаётся настоящим."""
 
     live_access_factory: Callable[[DataMcpAccess], LiveAccess] = staticmethod(lambda base: base)
@@ -288,7 +313,7 @@ class LiveMixin(ServiceBase):
         )
         if path is None or not path.is_file():
             return None
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = json.loads(self._readable(path).read_text(encoding="utf-8"))
         if (
             not isinstance(manifest, dict)
             or manifest.get("schema") not in ("kd2-live-register/1", "kd2-live-register/2")
@@ -506,51 +531,8 @@ class LiveMixin(ServiceBase):
                     ),
                 }
             )
-        structure_id = project_structure_id(project, configured.configuration)
-        steps = []
-        if structure_id not in self.store.ids():
-            checks.append(
-                {
-                    "check": "base.structure",
-                    "status": "warning",
-                    "message": f"Структура {structure_id} не загружена",
-                }
-            )
-            steps.append(
-                {
-                    "tool": "structure_load_project",
-                    "arguments": {"project": project, "configuration": configured.configuration},
-                }
-            )
-        else:
-            meta = self.store.meta(structure_id)
-            cached = {str(name).casefold() for name in _extension_list(meta.get("extensions"))}
-            # Структура собирается из активных расширений; отключённое в базе не сравнивается.
-            active = {ext["name"].casefold() for ext in data["extensions"] if ext["active"]}
-            config = data["configuration"]
-            fresh = (
-                meta.get("config_name", "").casefold() == config.get("name", "").casefold()
-                and meta.get("config_version") == config.get("version")
-                and cached == active
-                and not data.get("configuration_error")
-                and not data.get("extensions_error")
-            )
-            message = (
-                f"Структура {structure_id}: {meta.get('config_name')}, "
-                f"версия {meta.get('config_version')}; "
-                f"база: {config.get('name')}, версия {config.get('version')}; "
-                f"расширения только в структуре: {sorted(cached - active)}, "
-                f"только в базе: {sorted(active - cached)}"
-            )
-            checks.append(
-                {
-                    "check": "base.structure",
-                    "status": "ok" if fresh else "warning",
-                    "message": message
-                    if fresh
-                    else "Структура устарела или не сверена: " + message,
-                }
-            )
+        structure, steps = self._base_structure(project, configured.configuration, data)
+        checks.append(structure)
         return run.result(
             base=base,
             **data,
@@ -585,6 +567,14 @@ class LiveMixin(ServiceBase):
                     result.append(state)
         return run.result(base=base, plans=result)
 
+    @staticmethod
+    def _dump_folder(run: LiveRun, plan: str, folder: str = "rules") -> Path:
+        """Папка снятых правил названа именем плана: по ней его узнаёт проверка правил.
+
+        Не имя 1С планом быть не может, и записей у него нет — такая строка в путь не попадает.
+        """
+        return run.path / folder / plan if plan.isidentifier() else run.path / folder
+
     def _live_dump(
         self,
         access: LiveAccess,
@@ -600,8 +590,8 @@ class LiveMixin(ServiceBase):
             for kind, info in state.items()
             if info["present"] and info.get("binary")
         }
-        out = run.path / folder
-        out.mkdir()
+        out = self._dump_folder(run, plan, folder)
+        out.mkdir(parents=True)
         saved = []
         try:
             for kind, content in data.items():
@@ -646,7 +636,7 @@ class LiveMixin(ServiceBase):
                         {
                             "kind": item["kind"],
                             "project_id": self.workspace.open_rules(
-                                run.path / "rules" / rules.FILES[item["kind"]]
+                                self._dump_folder(run, plan) / rules.FILES[item["kind"]]
                             ).project.id,
                         }
                         for item in result["files"]
@@ -661,7 +651,7 @@ class LiveMixin(ServiceBase):
             path = self._read_path(files)
             if path.is_dir():
                 contents = {
-                    kind: (path / name).read_bytes()
+                    kind: self._readable(path / name).read_bytes()
                     for kind, name in rules.FILES.items()
                     if (path / name).is_file()
                 }
@@ -1124,12 +1114,13 @@ class LiveMixin(ServiceBase):
             raise ValueError("expect_rows требует query")
         with self._lock:
             sa, ta = self._live_pair(source, target)
-            states = [self._live_nodes(a, plan) for a in (sa, ta)]
-            included = execute(sa, exchange.plan_content_check(plan, object))
-            _required(included, "included", bool)
+            # Файлы — до базы: отказ в пути не требует к ней обращаться.
             archives = [
                 self._live_files(f) if f is not None else None for f in (source_rules, target_rules)
             ]
+            states = [self._live_nodes(a, plan) for a in (sa, ta)]
+            included = execute(sa, exchange.plan_content_check(plan, object))
+            _required(included, "included", bool)
             current_rules = [
                 self._live_rules_state(a, plan) if f is not None else None
                 for a, f in zip((sa, ta), archives, strict=True)

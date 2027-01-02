@@ -40,6 +40,7 @@ from kd_rules_mcp.authoring.ed.xml_dump import (
     read_description,
     read_manager_host,
 )
+from kd_rules_mcp.dump_names import dump_name
 from kd_rules_mcp.ed import build_references
 from kd_rules_mcp.ed.address import build_addresses
 from kd_rules_mcp.ed.executor_profile import ProfileDetection, detect_profile
@@ -1474,7 +1475,7 @@ class EdWriterMixin(EdAuthoringMixin):
                                     "format_package_invalid",
                                     "Папка должна содержать один Package.bin",
                                 )
-                            path = bins[0]
+                            path = self._readable(bins[0])
                         operation["patch"] = {
                             **data,
                             "origin": "imported",
@@ -2322,7 +2323,7 @@ class EdWriterMixin(EdAuthoringMixin):
         language = config.props.get("DefaultLanguage", "").removeprefix("Language.")
         names = [
             "Configuration.xml",
-            "Languages/" + language + ".xml",
+            "Languages/" + dump_name(language) + ".xml",
             "ExchangePlans/" + route.plan_name + ".xml",
         ]
         sources = {

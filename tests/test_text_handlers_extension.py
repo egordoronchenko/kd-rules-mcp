@@ -21,6 +21,8 @@ from kd_rules_mcp.validation.exchange_plan import PVD_RULE_VARIABLE
 from tests.test_handler_modules import BODY, procedure, rules_xml
 from tests.test_handlers_extension import Make, stand
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 __all__ = ["stand"]
 
 HOOK_NAME = "ТекстПравил"
@@ -293,6 +295,11 @@ def issues(report: dict) -> list[str]:
     return [item["check"] for item in report["issues"]["items"]]
 
 
+def module_skips(report: dict) -> list[dict]:
+    """Пропуски сверки с обработками конфигурации."""
+    return [item for item in report["skipped"] if item["check"].startswith("handlers.module")]
+
+
 def test_validation_with_text_extension(stand: Make, tmp_path: Path) -> None:
     base, load = service_with(stand, tmp_path, EXPORT + IMPORT + OLD_INITIALIZE)
     load()
@@ -308,6 +315,7 @@ def test_validation_with_text_extension(stand: Make, tmp_path: Path) -> None:
     assert issues(after).count("handlers.extension_method") == 1
     assert not [name for name in issues(after) if name.startswith("handlers.module")]
     assert PVD_RULE_VARIABLE in issues(after)
+    assert not module_skips(after)
     with pytest.raises(Kd2Error, match=HOOK_NAME):
         base.service.handlers_extension_build(project, "both", "kit")
 
@@ -325,7 +333,7 @@ def test_unknown_mode_reason_reaches_validation_and_builder(stand: Make, tmp_pat
     load()
     project = base.open("ExchangeRules", rules_xml(BODY))
     report = base.service.rules_validate(project, "both", None, None, "handlers.", 0, 50)
-    assert "нет «Загрузить»" in str(report["skipped"])
+    assert module_skips(report) and "нет «Загрузить»" in str(module_skips(report))
     with pytest.raises(Kd2Error, match="нет «Загрузить»"):
         base.service.handlers_extension_build(project, "both", "kit")
 

@@ -41,6 +41,7 @@ from kd_rules_mcp.authoring.ed.xml_dump import (
     read_description,
     serialize,
 )
+from kd_rules_mcp.dump_names import dump_name
 from kd_rules_mcp.errors import Kd2Error
 from kd_rules_mcp.kd2.model import ExchangeRules
 from kd_rules_mcp.links import refuse_links
@@ -158,7 +159,7 @@ def read_handlers_host(root: Path) -> HandlersHost:
     except AuthoringPreconditionError as error:
         raise _profile_error(error) from error
     language_name = configuration.props.get("DefaultLanguage", "").removeprefix("Language.")
-    language = take(f"Languages/{language_name}.xml", "Language", language_name)
+    language = take(f"Languages/{dump_name(language_name)}.xml", "Language", language_name)
     module = take(f"CommonModules/{MANAGER_MODULE}.xml", "CommonModule", MANAGER_MODULE)
     code = root / "CommonModules" / MANAGER_MODULE / "Ext" / "Module.bsl"
     routines = read_routines(code.read_text("utf-8-sig")) if code.is_file() else []

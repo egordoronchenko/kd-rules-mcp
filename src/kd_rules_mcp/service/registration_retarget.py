@@ -437,7 +437,7 @@ class RegistrationRetargetMixin(EdAuthoringMixin):
                         code="registration.source_required",
                     )
                 if opened.source_path is not None:
-                    source_bytes = opened.source_path.read_bytes()
+                    source_bytes = self._readable(opened.source_path).read_bytes()
                     source_hash = sha256(source_bytes)
                     # Снимок после перезапуска сериализован заново: origin не равен файлу.
                     if content_changed(opened, opened.source_path, source_bytes):

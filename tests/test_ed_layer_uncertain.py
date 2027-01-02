@@ -11,6 +11,8 @@ from tests.test_ed_layers import ROOT
 from tests.test_service_ed_authoring import setup as authoring_setup
 from tests.test_service_ed_writer import writer_setup as manager_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 MODULE = "CommonModules/МенеджерДемо/Ext/Module.bsl"
 configured_authoring = authoring_setup
 writer_setup = manager_setup

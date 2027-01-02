@@ -72,6 +72,7 @@ _DETAIL = frozenset(
         "manager",
         "object_filter",
         "node_filter",
+        "node_filter_unread",
         "nodes_by_bsp",
         "nodes_by_condition",
         "modes",
@@ -273,14 +274,15 @@ def _explanation(
         status, reason = "unavailable", _CODES
     elif recipients is None:
         status, reason = "unavailable", plan["recipients_error"] or _UNAVAILABLE
-    elif problems:
-        status, reason = "unavailable", problems[0]
     elif outside:
         status, reason = "mismatch", _MISMATCH_OUTSIDE
     elif mismatches:
         status, reason = "mismatch", _MISMATCH_BSP
     else:
         status, reason = _plan_status(node_verdicts)
+        # Доказанное расхождение непосчитанное правило не отменяет, остальное — отменяет.
+        if problems and status != "mismatch":
+            status, reason = "unavailable", problems[0]
     for view, source in zip(views, detail, strict=True):
         nodes, cut = _cap(
             [_public_node(node, view, node["code"] in recipient_codes) for node in plan["nodes"]]
@@ -295,6 +297,9 @@ def _explanation(
             "node_filter": {
                 "conditions": _public_rows(source["node_filter"], node_side=True),
                 "consistent": view["consistent"],
+                **(
+                    {"unread": source["node_filter_unread"]} if source["node_filter_unread"] else {}
+                ),
             },
             "nodes": nodes,
         }
@@ -394,6 +399,10 @@ def _signal(view: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
     by_rule: bool | None = False
     if node["deleted"]:
         exclude = _DELETED
+    elif view["problem"]:
+        # Режим узла или узлы по условию не посчитаны: ни «да», ни «нет» правило не говорит.
+        unknown = True
+        by_rule = None
     elif mode in _NEGATIVE_MODES:
         exclude = f"режим {mode}"
     elif mode == "ВыгружатьВсегда":
@@ -441,12 +450,13 @@ def _rule_view(rule: dict[str, Any], universe: set[str]) -> dict[str, Any]:
     object_result = _fold_object(object_roots, conjunction=True)
     folded = _fold_nodes(node_roots, conjunction=True, universe=universe)
     bsp = rule["nodes_by_bsp"]
-    consistent = None if rule["error"] or folded is None or bsp is None else folded == set(bsp)
-    problem = None
-    if rule["error"]:
-        problem = rule["error"]
-    elif consistent is None:
-        problem = _leaf_error(node_roots) or _UNAVAILABLE
+    # Дерево условий нужно только самопроверке и строке «какое условие не выполнено»: узлы по
+    # условию посчитала сама БСП, и ответу «почему узел получатель» дерево не требуется.
+    unread = rule["error"] or rule["node_filter_unread"]
+    consistent = None if unread or folded is None or bsp is None else folded == set(bsp)
+    problem = rule["error"]
+    if problem is None and rule["nodes_by_condition"] is None:
+        problem = rule["node_filter_unread"] or _leaf_error(node_roots) or _UNAVAILABLE
     return {
         "object_result": object_result,
         "consistent": consistent,
@@ -708,7 +718,7 @@ def _detail(value: Any, name: str) -> dict[str, Any]:
             _bad(f"{name}.modes")
         seen.add(code)
         modes.append({"code": code, "mode": _text(mode["mode"], f"{name}.modes[{index}].mode")})
-    error = data["error"]
+    error, unread = data["error"], data["node_filter_unread"]
     return {
         "flag_attribute": _text(data["flag_attribute"], f"{name}.flag_attribute"),
         "handlers": _strings(data["handlers"], f"{name}.handlers"),
@@ -721,6 +731,9 @@ def _detail(value: Any, name: str) -> dict[str, Any]:
             _node_row(item, f"{name}.node_filter[{index}]")
             for index, item in enumerate(_list(data["node_filter"], f"{name}.node_filter"))
         ],
+        "node_filter_unread": None
+        if unread is None
+        else _text(unread, f"{name}.node_filter_unread"),
         "nodes_by_bsp": _codes(data["nodes_by_bsp"], f"{name}.nodes_by_bsp"),
         "nodes_by_condition": _codes(data["nodes_by_condition"], f"{name}.nodes_by_condition"),
         "modes": modes,

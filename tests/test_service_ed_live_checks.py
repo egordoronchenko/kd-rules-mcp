@@ -11,6 +11,8 @@ from kd_rules_mcp.errors import EdAuthoringAckRequiredError
 from tests.test_service_ed_writer import DATA, apply_packet, build, manager_operations
 from tests.test_service_ed_writer import writer_setup as writer_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 def test_live_enum_warning_requires_build_ack(writer_setup):
     service, args, root = writer_setup

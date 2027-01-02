@@ -33,6 +33,8 @@ from tests.test_service_ed_writer import (
     writer_setup as writer_setup,
 )
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 
 @pytest.mark.parametrize(
     "path",

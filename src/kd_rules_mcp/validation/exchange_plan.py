@@ -89,12 +89,10 @@
 
 import re
 import sqlite3
-from collections.abc import Iterator, Sequence
-from pathlib import Path
+from collections.abc import Iterable, Iterator
 
 from kd_rules_mcp.kd2.bsl_text import (
     bsl_code,
-    code_matches,
     join_code,
     literals,
     previous_char,
@@ -104,7 +102,7 @@ from kd_rules_mcp.kd2.bsl_text import (
     strip_comments,
 )
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules, rule_code
-from kd_rules_mcp.kd2.queries import tokens
+from kd_rules_mcp.structures.handler_modules import MODULE, UNKNOWN
 from kd_rules_mcp.structures.queries import exchange_plan_autoregistration
 from kd_rules_mcp.validation.address import (
     CONVERSION_ADDRESS,
@@ -119,7 +117,6 @@ from kd_rules_mcp.validation.call_graph import (
     _ALGORITHM,
     _ALGORITHM_EXECUTE,
     _EXECUTE_OPAQUE,
-    _EXECUTE_STRING,
     CallGraph,
     _algorithms,
     _disabled,
@@ -129,15 +126,31 @@ from kd_rules_mcp.validation.call_graph import (
     _Text,
     build_call_graph,
 )
+from kd_rules_mcp.validation.handler_flow import (
+    FALSE,
+    TRUE,
+    UNDEFINED,
+    HandlerFlow,
+    State,
+    Value,
+    Verdict,
+    any_done,
+    given,
+    live_code,
+    verdict,
+)
 from kd_rules_mcp.validation.handler_modules import (
+    SOURCE,
     TARGET,
     check_handler_modules,
     event_side,
     executes_modules,
+    handler_modules,
 )
 from kd_rules_mcp.validation.handlers import EVENT_AREAS
 from kd_rules_mcp.validation.pks_export import export_kind
 from kd_rules_mcp.validation.report import ValidationReport
+from kd_rules_mcp.validation.rules_plan import PlanClues, RulesPlan, resolve_plans
 from kd_rules_mcp.validation.structure import (
     REF_ONLY_LOAD_NOTE,
     Structure,
@@ -174,7 +187,7 @@ _MANUAL = (
     "в обмене через план обмена эта часть не исполняется"
 )
 # Нет структуры источника или плана в ней: не видно, дойдёт ли объект до ПВД.
-_PLAN_UNKNOWN = "состав плана обмена неизвестен: не видно, регистрируется ли объект"
+_PLAN_UNKNOWN = "состав плана обмена неизвестен"
 _PREDEFINED_PREFIXES = (
     "СправочникСсылка.",
     "ПланВидовХарактеристикСсылка.",
@@ -184,15 +197,8 @@ _PREDEFINED_PREFIXES = (
 _PREDEFINED_NAME = "имяпредопределенныхданных"
 _SHOWN = 12
 
-_POSTED_ASSIGN = re.compile(r"(?<![\w.])Объект\s*\.\s*Проведен\s*=", re.IGNORECASE)
-_MODE_ASSIGN = re.compile(r"(?<![\w.])РежимЗаписи\s*=\s*([^\n]*)", re.IGNORECASE)
 _OBJECT_WRITE = re.compile(r"(?<![\w.])Объект\s*\.\s*Записать\s*\(", re.IGNORECASE)
 _SELECTION = re.compile(r"(?<![\w.])ВыборкаДанных\b", re.IGNORECASE)
-_EXPORT_KEY_ASSIGN = re.compile(r"(?<![\w.])КлючВыгружаемыхДанных\s*=", re.IGNORECASE)
-_REMEMBER_TRUE = re.compile(
-    r"(?<![\w.])ЗапоминатьВыгруженные\s*=\s*Истина\b",
-    re.IGNORECASE,
-)
 _PREDEFINED_MARK = re.compile(
     r"(?<![\w.])(?:ИмяПредопределенныхДанных|ПредопределенноеЗначение)\b",
     re.IGNORECASE,
@@ -206,29 +212,14 @@ _DYNAMIC_INDEX = re.compile(
     r'(?<![\w.])(?:ВходящиеДанные|ИсходящиеДанные)\s*\[\s*(?!")',
     re.IGNORECASE,
 )
-_DYNAMIC_OBJECT = re.compile(r"(?<![\w.])Объект\s*\[", re.IGNORECASE)
-_BYPASS_TRUE = re.compile(r"(?<![\w.])(?:Отказ|Пусто)\s*=\s*Истина\b", re.IGNORECASE)
 _LOAD_FLAG_EVENTS = ("ПриЗагрузке", "ПослеЗагрузки")
 _PKS_NAME_EVENTS = ("ПередВыгрузкой", "ПриВыгрузке")
-_EXPORT_WHOLE = re.compile(r"(?<![\w.])ВыгрузитьОбъект\s*=\s*Истина\b", re.IGNORECASE)
-_PREDEFINED_ASSIGN = re.compile(
-    r"(?<![\w.])ИмяПредопределенногоЭлемента\s*=\s*([^\n]*)",
-    re.IGNORECASE,
-)
-_LOAD_MODE_EVENTS = (
-    "ПередКонвертациейОбъекта",
-    "ПередЗагрузкойОбъекта",
-    "ПослеЗагрузкиОбъекта",
-)
-_EXPRESSION_ASSIGN = re.compile(r"(?<![\w.])Выражение\s*=\s*([^\n]*)", re.IGNORECASE)
 # Обработчики группы, которые видят «ВходящиеДанные» до чтения свойств строки.
 _GROUP_FILLERS = ("ПередОбработкойВыгрузки", "ПередВыгрузкой", "ПриВыгрузке")
 _INCOMING_ASSIGN = re.compile(
     r"(?<![\w.])(?:ВходящиеДанные|ИсходящиеДанные)\s*=\s*([^\n]*)",
     re.IGNORECASE,
 )
-_VALUE_ASSIGN = re.compile(r"(?<![\w.])Значение\s*=\s*([^\n]*)", re.IGNORECASE)
-_COLLECTION_ASSIGN = re.compile(r"(?<![\w.])КоллекцияОбъектов\s*=\s*([^\n]*)", re.IGNORECASE)
 _STRUCTURE_NEW = re.compile(r"Новый\s+(?:Структура|Соответствие)\b", re.IGNORECASE)
 
 
@@ -236,8 +227,7 @@ def check_exchange_plan(
     rules: ExchangeRules,
     source: sqlite3.Connection | None,
     target: sqlite3.Connection | None,
-    plan_name: str | None = None,
-    plan_hints: Sequence[str] = (),
+    clues: PlanClues | None = None,
     graph: CallGraph | None = None,
     registration: RegistrationRules | None = None,
 ) -> ValidationReport:
@@ -246,31 +236,29 @@ def check_exchange_plan(
     `registration` — правила регистрации плана: ПКО с ПРО режима выгрузки может уйти
     целиком, оговорка «только ссылка» к нему не пишется.
 
-    `plan_name` — имя плана этих правил (каталог `ExchangePlans/<Имя>`). Состав
-    ищется в структуре источника так же, как у `registration.plan_membership`.
-    `plan_hints` — каталоги пути файла правил: когда имя не задано, план называет
-    каталог, равный имени ровно одного плана обмена структуры (папка живых правил).
+    `clues` — чем назван план этих правил (`plan_clues`); что из них следует, решает
+    `resolve_plans`. Состав берётся из структуры источника.
     """
-    _REACH_CACHE.clear()
     _NAME_CACHE.clear()
     report = ValidationReport()
     source_structure = Structure.load(source) if source is not None else None
     target_structure = Structure.load(target) if target is not None else None
     algorithms = _algorithms(rules)
     graph = graph or build_call_graph(rules)
-    plan_content = _rules_plan_content(source, plan_name, plan_hints)
+    source_plan, target_plan = resolve_plans(clues or PlanClues(), (source, target))
+    plan_content = _plan_content(source, source_plan)
     _check_header(report, rules, source)
     _check_values(report, rules, source_structure, target_structure, algorithms, graph)
-    _check_posting(report, rules, target_structure, algorithms)
-    _check_object_write(report, rules, registration)
-    _check_modified_flag(report, rules, algorithms)
-    _check_table_clear(report, rules, target_structure, algorithms)
+    _check_posting(report, rules, target_structure, graph)
+    _check_object_write(report, rules, registration, graph)
+    _check_modified_flag(report, rules, graph.flow)
+    _check_table_clear(report, rules, target_structure, graph.flow)
     _check_repeated_table(report, rules, target_structure)
     _check_ambiguous_pko(report, rules, source_structure, algorithms)
-    _check_multiple_pvd(report, rules, plan_content, graph)
+    _check_multiple_pvd(report, rules, plan_content, source_plan.reason, graph)
     _check_pvd(report, rules, algorithms, graph)
-    _check_pvd_refusal(report, rules, algorithms, plan_content)
-    _check_export_key(report, rules, algorithms)
+    _check_pvd_refusal(report, rules, graph.flow, plan_content, source_plan.reason)
+    _check_export_key(report, rules, graph.flow)
     _check_attached(report, rules)
     _check_object_params(report, rules)
     if not executes_modules(source):
@@ -282,78 +270,22 @@ def check_exchange_plan(
             source,
             target,
             enabled_handlers(rules),
-            lambda side: resolve_plan_name(side, plan_name, plan_hints),
+            {SOURCE: source_plan, TARGET: target_plan},
         )
     )
     _check_incoming(report, rules, algorithms, graph)
     return report
 
 
-def plan_name_from_path(path: Path | str | None) -> str | None:
-    """Имя плана обмена, если файл правил лежит в каталоге `ExchangePlans/<Имя>`."""
-    if not path:
-        return None
-    parts = Path(path).parts
-    for index, part in enumerate(parts[:-1]):
-        if part.casefold() == "exchangeplans":
-            return parts[index + 1] or None
-    return None
-
-
-def _rules_plan_content(
-    source: sqlite3.Connection | None,
-    plan_name: str | None,
-    plan_hints: Sequence[str] = (),
-) -> dict[str, bool] | None:
-    """Состав плана правил: тип элемента → авторегистрация. Нет плана — `None`.
-
-    Имя задано — ищется `ПланОбмена.<Имя>` (`registration.plan_membership`,
-    `exchange_plan_autoregistration`). Имя не задано и в структуре ровно один
-    план обмена — берётся он. Несколько планов без имени или план не найден —
-    состав неизвестен.
-    """
-    name = resolve_plan_name(source, plan_name, plan_hints) if source is not None else None
-    if source is None or name is None:
+def _plan_content(source: sqlite3.Connection | None, plan: RulesPlan) -> dict[str, bool] | None:
+    """Состав плана правил: тип элемента → авторегистрация. План не определён — `None`."""
+    if source is None or plan.name is None:
         return None
     factory = source.row_factory
     try:
-        return exchange_plan_autoregistration(source, name)
+        return exchange_plan_autoregistration(source, plan.name)
     finally:
         source.row_factory = factory
-
-
-def resolve_plan_name(
-    connection: sqlite3.Connection, plan_name: str | None, plan_hints: Sequence[str]
-) -> str | None:
-    """Имя плана обмена этих правил в структуре; план не определён или его там нет — `None`."""
-    name = (plan_name or "").strip()
-    if not name:
-        names = _exchange_plan_names(connection)
-        if len(names) != 1:
-            # Живые правила лежат в папке с именем плана (`…/ПравилаОбмена/<план>/`): каталог
-            # пути, равный имени ровно одного плана структуры, называет план.
-            names = [item for item in names if item in plan_hints]
-            if len(names) != 1:
-                return None
-        name = names[0]
-    return name if _exchange_plan_exists(connection, name) else None
-
-
-def _exchange_plan_names(connection: sqlite3.Connection) -> list[str]:
-    rows = connection.execute(
-        "SELECT name FROM objects WHERE kind = 'ПланОбмена' AND is_group = 0 ORDER BY name"
-    )
-    return [str(row[0]) for row in rows]
-
-
-def _exchange_plan_exists(connection: sqlite3.Connection, name: str) -> bool:
-    """План `ПланОбмена.<Имя>` есть в структуре. Имя с точкой — уже полное."""
-    lookup = name if "." in name else f"ПланОбмена.{name}"
-    row = connection.execute(
-        "SELECT kind FROM objects WHERE is_group = 0 AND kind || '.' || name = ? LIMIT 1",
-        (lookup,),
-    ).fetchone()
-    return row is not None and str(row[0]) == "ПланОбмена"
 
 
 def _check_header(
@@ -466,32 +398,32 @@ def _check_predefined(
     # до создания (БСП:8832). Между разными конфигурациями GUID разные.
     if pko.get("СинхронизироватьПоИдентификатору") is True and _same_configuration(source, target):
         return
-    named = _predefined_name_assigned(pko, rules, algorithms)
-    if named is None:
+    named = _predefined_name(pko, graph.flow, _executes(source.connection))
+    if named.answer == "unknown":
         report.skip(
             PREDEFINED_PKZ,
-            f"{rule_address(pko)}: присваивание имени предопределённого непрозрачно — "
-            "не видно, попадёт ли оно в узел «Ссылка»",
+            f"{rule_address(pko)}: не видно, попадёт ли «ИмяПредопределенногоЭлемента» "
+            f"в узел «Ссылка», — {named.reason}",
         )
         return
-    if named:
+    if named.answer == "always":
         return
     found = _predefined_search(pko, algorithms)
     if found is None:
         report.skip(
             PREDEFINED_PKZ,
-            f"{rule_address(pko)}: обработчик поиска непрозрачен — не видно, "
-            "ищет ли он по имени предопределённого",
+            f"{rule_address(pko)}: обработчик поиска работает с предопределёнными или непрозрачен "
+            "— не видно, найдёт ли он элемент",
         )
         return
     if found:
         return
-    creates = _creates_predefined_copy(rules, pko, graph)
+    creates = _creates_predefined_copy(pko, graph.exported_whole(pko.code))
     if creates is None:
         report.skip(
             PREDEFINED_PKZ,
-            f"{rule_address(pko)}: не видно, выгружается ли объект целиком — "
-            "от этого зависит, создаст ли приёмник элемент",
+            f"{rule_address(pko)}: не видно, выгружается ли объект целиком, — от этого зависит, "
+            f"создаст ли приёмник элемент ({graph.mode_reason(pko.code)})",
         )
         return
     if not creates:
@@ -510,7 +442,7 @@ def _check_posting(
     report: ValidationReport,
     rules: ExchangeRules,
     target: Structure | None,
-    algorithms: dict[str, str],
+    graph: CallGraph,
 ) -> None:
     if target is None:
         report.skip(
@@ -518,21 +450,8 @@ def _check_posting(
             "нет структуры приёмника — не видно, проводится ли документ",
         )
         return
-    global_mode, global_opaque = _posting_modes(
-        {name: _event(rules, name) for name in _LOAD_MODE_EVENTS},
-        algorithms,
-    )
-    if global_mode == "sets":
-        return
-    if global_mode == "opaque":
-        report.skip(
-            DOCUMENT_POSTING,
-            "событие конвертации "
-            + _quoted(global_opaque)
-            + " непрозрачно — не видно, задаёт ли оно режим записи",
-        )
-        return
-    unreachable = unreachable_pko_codes(rules)
+    executes = _executes(target.connection)
+    unreachable = unreachable_pko_codes(rules, graph)
     for pko in rules.pko():
         if rule_code(pko.code) in unreachable:
             continue
@@ -540,24 +459,21 @@ def _check_posting(
             continue
         if _conducted_pks(pko):
             continue
-        mode, opaque = _posting_modes(
-            {event: str(pko.get(event)) for event in _PKO_POSTING_EVENTS},
-            algorithms,
-        )
-        if mode == "sets":
+        decided = _posting(pko, rules, graph.flow, executes)
+        if decided.answer == "always":
             continue
-        if mode == "opaque":
+        if decided.answer == "unknown":
             report.skip(
                 DOCUMENT_POSTING,
-                f"{rule_address(pko)}: обработчик {_quoted(opaque)} непрозрачен — не видно, "
-                "задаёт ли он режим записи или «Проведен»",
+                f"{rule_address(pko)}: не видно, задают ли обработчики режим записи или "
+                f"«Проведен», — {decided.reason}",
             )
             continue
         report.warning(
             DOCUMENT_POSTING,
             rule_address(pko),
             "У ПКО документа нет включённого ПКС «Проведен»: новый документ записывается "
-            "непроведённым, найденный сохраняет состояние приёмника",
+            "непроведённым, найденный сохраняет состояние приёмника" + decided.reason,
         )
 
 
@@ -567,14 +483,17 @@ _WRITE_OTHER = _WRITE_PREFIX + "запись выполнится дважды �
 
 
 def _check_object_write(
-    report: ValidationReport, rules: ExchangeRules, registration: RegistrationRules | None
+    report: ValidationReport,
+    rules: ExchangeRules,
+    registration: RegistrationRules | None,
+    graph: CallGraph,
 ) -> None:
-    ref_only = ref_only_pko_codes(rules)
+    ref_only = ref_only_pko_codes(rules, graph)
     ref_only -= mode_pko_codes(rules, registration, ref_only)
     for pko in rules.pko():
         if _disabled(pko):
             continue
-        text = str(pko.get("ПослеЗагрузки"))
+        text = live_code(str(pko.get("ПослеЗагрузки")))
         if _OBJECT_WRITE.search(bsl_code(text)):
             document = str(pko.get("Приемник")).startswith("ДокументСсылка.")
             template = _WRITE_DOCUMENT if document else _WRITE_OTHER
@@ -582,7 +501,7 @@ def _check_object_write(
             if rule_code(pko.code) in ref_only:
                 message += REF_ONLY_LOAD_NOTE
             report.warning(OBJECT_WRITE, rule_address(pko), message)
-    conversion = _event(rules, "ПослеЗагрузкиДанных")
+    conversion = live_code(_event(rules, "ПослеЗагрузкиДанных"))
     if _OBJECT_WRITE.search(bsl_code(conversion)):
         report.warning(
             OBJECT_WRITE,
@@ -629,9 +548,7 @@ _MODIFIED_TEXT = (
 )
 
 
-def _check_modified_flag(
-    report: ValidationReport, rules: ExchangeRules, algorithms: dict[str, str]
-) -> None:
+def _check_modified_flag(report: ValidationReport, rules: ExchangeRules, flow: HandlerFlow) -> None:
     """`ОбъектМодифицирован = Ложь` в загрузке ПКО не отменяет штатную запись.
 
     `ПрочитатьОбъект` ставит переменную в Истина перед `ПриЗагрузке` (БСП:10624)
@@ -646,15 +563,13 @@ def _check_modified_flag(
         if not events:
             continue
         found: list[str] = []
-        opaque = False
+        opaque = ""
         for name in events:
-            state = _scan_assignment(
-                str(pko.get(name)), algorithms, "ОбъектМодифицирован", frozenset({"ложь"})
-            )
-            if state == "hit":
+            states = flow.chain([(str(pko.get(name)), name)], {"объектмодифицирован": TRUE})
+            if any(value.truth is False for (value,) in states):
                 found.append(name)
-            elif state == "opaque":
-                opaque = True
+            else:
+                opaque = opaque or _hidden(states)
         if found:
             report.warning(
                 MODIFIED_FLAG,
@@ -665,8 +580,8 @@ def _check_modified_flag(
         if opaque:
             report.skip(
                 MODIFIED_FLAG,
-                f"{rule_address(pko)}: обработчик загрузки непрозрачен — не видно, "
-                "присваивается ли «ОбъектМодифицирован = Ложь»",
+                f"{rule_address(pko)}: не видно, присваивается ли «ОбъектМодифицирован = Ложь», "
+                f"— {opaque}",
             )
 
 
@@ -674,7 +589,7 @@ def _check_table_clear(
     report: ValidationReport,
     rules: ExchangeRules,
     target: Structure | None,
-    algorithms: dict[str, str],
+    flow: HandlerFlow,
 ) -> None:
     """`НеОчищать` у группы табличной части загрузчик ТЧ не получает.
 
@@ -693,8 +608,11 @@ def _check_table_clear(
                 continue
             kind = _collection_class(group, pko, target)
             address = pks_address(pko.code, path)
+            states = flow.chain([(handler, "ПередОбработкойВыгрузки")], {"неочищать": FALSE})
+            keeps = any(value.truth is True for (value,) in states)
+            hidden = _hidden(states)
             if kind is None:
-                if _may_assign_clear(handler, algorithms):
+                if keeps or hidden:
                     report.skip(
                         TABLE_NO_CLEAR,
                         f"{address}: вид группы не определён — не видно, "
@@ -703,8 +621,7 @@ def _check_table_clear(
                 continue
             if kind != "table":
                 continue
-            state = _scan_assignment(handler, algorithms, "НеОчищать", frozenset({"истина", "1"}))
-            if state == "hit":
+            if keeps:
                 name = side_name(group, "Приемник") or side_name(group, "Источник")
                 report.warning(
                     TABLE_NO_CLEAR,
@@ -715,16 +632,11 @@ def _check_table_clear(
                     "не сохраняются",
                 )
                 continue
-            if state == "opaque":
+            if hidden:
                 report.skip(
                     TABLE_NO_CLEAR,
-                    f"{address}: «ПередОбработкойВыгрузки» непрозрачен — не видно, "
-                    "выставляет ли обработчик «НеОчищать»",
+                    f"{address}: не видно, выставляет ли обработчик «НеОчищать», — {hidden}",
                 )
-
-
-def _may_assign_clear(handler: str, algorithms: dict[str, str]) -> bool:
-    return _scan_assignment(handler, algorithms, "НеОчищать", frozenset({"истина", "1"})) != "none"
 
 
 def _check_repeated_table(
@@ -969,6 +881,7 @@ def _check_multiple_pvd(
     report: ValidationReport,
     rules: ExchangeRules,
     plan_content: dict[str, bool] | None,
+    plan_reason: str,
     graph: CallGraph,
 ) -> None:
     """Обмен через план берёт одно ПВД на объект метаданных — первое включённое.
@@ -989,7 +902,7 @@ def _check_multiple_pvd(
         if len(nodes) < 2:
             continue
         if plan_content is None:
-            report.skip(MULTIPLE_PVD, f"{rule_address(nodes[0])}: {_PLAN_UNKNOWN}")
+            report.skip(MULTIPLE_PVD, f"{rule_address(nodes[0])}: {_PLAN_UNKNOWN}: {plan_reason}")
             continue
         if selection not in plan_content:
             continue
@@ -1005,8 +918,9 @@ def _check_multiple_pvd(
 def _check_pvd_refusal(
     report: ValidationReport,
     rules: ExchangeRules,
-    algorithms: dict[str, str],
+    flow: HandlerFlow,
     plan_content: dict[str, bool] | None,
+    plan_reason: str,
 ) -> None:
     """`Отказ` в `ПередОбработкой` ПВД выборка изменений не проверяет.
 
@@ -1022,11 +936,12 @@ def _check_pvd_refusal(
         handler = str(pvd.get("ПередОбработкойПравила"))
         if not handler.strip():
             continue
-        state = _scan_assignment(handler, algorithms, "Отказ", frozenset({"истина"}))
-        if state == "hit":
+        states = flow.chain([(handler, "ПередОбработкой")], {"отказ": FALSE})
+        # Вычисленный отказ тоже не проверят: присваивание не действует при любом значении.
+        if any(value.truth is True or value.kind == "computed" for (value,) in states):
             selection = str(pvd.get("ОбъектВыборки")).strip()
             if plan_content is None:
-                report.skip(PVD_REFUSAL, f"{rule_address(pvd)}: {_PLAN_UNKNOWN}")
+                report.skip(PVD_REFUSAL, f"{rule_address(pvd)}: {_PLAN_UNKNOWN}: {plan_reason}")
                 continue
             if selection not in plan_content:
                 continue
@@ -1038,92 +953,58 @@ def _check_pvd_refusal(
                 "Чтобы объект не уходил — правило регистрации или отказ в «ПередВыгрузкой» ПВД.",
             )
             continue
-        if state == "opaque":
+        if hidden := _hidden(states):
             report.skip(
                 PVD_REFUSAL,
-                f"{rule_address(pvd)}: «ПередОбработкой» непрозрачен — не видно, "
-                "присваивается ли «Отказ = Истина»",
+                f"{rule_address(pvd)}: не видно, присваивается ли «Отказ = Истина», — {hidden}",
             )
 
 
-def _check_export_key(
-    report: ValidationReport, rules: ExchangeRules, algorithms: dict[str, str]
-) -> None:
+def _check_export_key(report: ValidationReport, rules: ExchangeRules, flow: HandlerFlow) -> None:
+    """`КлючВыгружаемыхДанных` и запоминание выгруженных — на одном пути обработчиков.
+
+    Ключ без запоминания не используется; запоминание без ключа берёт ключом имя ПКО. Флаг ПКО
+    сам по себе обычную выгрузку не запоминает: локальная переменная до обработчика истинна только
+    при ссылке объекта на себя (БСП:398). Ключ к этому моменту — имя ПКО (БСП:424), внутреннее
+    представление пишется раньше обработчика и только при уже истинном флаге (БСП:469–471).
+    Оба события до выгрузки возвращают обе переменные (БСП381:511–512, 540–543).
+    """
+    start = {"ключвыгружаемыхданных": _OWN_KEY, "запоминатьвыгруженные": FALSE}
     for pko in rules.pko():
         if _disabled(pko):
             continue
-        expanded = _expand(str(pko.get("ПередВыгрузкой")), algorithms)
-        has_key = _assigned(_EXPORT_KEY_ASSIGN, expanded.code)
-        remembers = _assigned(_REMEMBER_TRUE, expanded.code)
-        if has_key and not remembers:
-            if expanded.opaque:
-                report.skip(
-                    EXPORT_KEY,
-                    f"{rule_address(pko)}: «ПередВыгрузкой» непрозрачен — не видно, "
-                    "включает ли обработчик запоминание выгруженных",
-                )
-            else:
+        address = rule_address(pko)
+        states = flow.chain(flow.export_events(pko), start)
+        keyed = [state for state in states if state[0] != _OWN_KEY]
+        if keyed and not any(remember.truth is True for _key, remember in keyed):
+            hidden = _hidden((remember,) for _key, remember in keyed)
+            if not hidden:
                 report.warning(
                     EXPORT_KEY,
-                    rule_address(pko),
+                    address,
                     f"{_MANUAL}: «КлючВыгружаемыхДанных» без запоминания выгруженных",
                 )
-                continue
-        _check_export_cache(report, pko, expanded, algorithms)
-
-
-def _check_export_cache(
-    report: ValidationReport, pko: Node, expanded: _Text, algorithms: dict[str, str]
-) -> None:
-    """Кэш включён присваиванием, а ключ остаётся именем ПКО.
-
-    Флаг ПКО сам по себе обычную выгрузку не запоминает: локальная переменная
-    до обработчика истинна только при ссылке объекта на себя (БСП:398). Ключ
-    к этому моменту — имя ПКО (БСП:424), внутреннее представление пишется раньше
-    обработчика и только при уже истинном флаге (БСП:469–471).
-    """
-    cleaned = strip_comments(expanded.code)
-    state = _export_cache_state(cleaned)
-    address = rule_address(pko)
-    if state == "off" or state == "keyed":
-        return
-    if state == "literal" or _text_opaque(expanded, algorithms):
-        report.skip(
-            EXPORT_CACHE,
-            f"{address}: «ПередВыгрузкой» непрозрачен — не видно, задаёт ли обработчик "
-            "«КлючВыгружаемыхДанных» при включённом запоминании",
-        )
-        return
-    report.warning(
-        EXPORT_CACHE,
-        address,
-        "«ПередВыгрузкой» включает запоминание выгруженных и не задаёт "
-        "«КлючВыгружаемыхДанных». В обычном входе ключ остаётся именем ПКО, "
-        "поэтому разные объекты принимаются за один",
-    )
-
-
-def _export_cache_state(code: str) -> str:
-    """Состояние кэша в обработчике.
-
-    `on` — `= Истина` без ключа; `keyed` — ключ задан;
-    `literal` — правая часть не булев литерал.
-    """
-    on = False
-    unknown = False
-    for raw in _assign_rhs(code, "ЗапоминатьВыгруженные"):
-        token = raw.strip().rstrip(";").strip().casefold()
-        if token == "истина":
-            on = True
-        elif token != "ложь":
-            unknown = True
-    if _assign_rhs(code, "КлючВыгружаемыхДанных"):
-        return "keyed"
-    if on:
-        return "on"
-    if unknown:
-        return "literal"
-    return "off"
+            else:
+                report.skip(
+                    EXPORT_KEY,
+                    f"{address}: не видно, включают ли обработчики запоминание выгруженных, "
+                    f"— {hidden}",
+                )
+        bare = [state for state in states if state[0] == _OWN_KEY or state[0].kind == "unread"]
+        if any(key == _OWN_KEY and remember.truth is True for key, remember in bare):
+            report.warning(
+                EXPORT_CACHE,
+                address,
+                "«ПередВыгрузкой» включает запоминание выгруженных и не задаёт "
+                "«КлючВыгружаемыхДанных». В обычном входе ключ остаётся именем ПКО, "
+                "поэтому разные объекты принимаются за один",
+            )
+        elif hidden := _hidden((remember,) for _key, remember in bare):
+            report.skip(
+                EXPORT_CACHE,
+                f"{address}: не видно, задают ли обработчики «КлючВыгружаемыхДанных» при "
+                f"включённом запоминании, — {hidden}",
+            )
 
 
 _STRUCTURE_METHODS = frozenset({"вставить", "свойство", "очистить", "количество", "удалить"})
@@ -1257,7 +1138,7 @@ def _check_pvd_rule_variable(report: ValidationReport, rules: ExchangeRules) -> 
             text = pvd.get(event)
             if not isinstance(text, str) or "правило" not in text.casefold():
                 continue
-            used, assigned = _bare_name_uses(bsl_code(text), _RULE_NAME)
+            used, assigned = _bare_name_uses(bsl_code(live_code(text)), _RULE_NAME)
             if used and not assigned:
                 report.error(
                     PVD_RULE_VARIABLE,
@@ -1396,7 +1277,11 @@ def enabled_handlers(rules: ExchangeRules) -> set[tuple[str, str]]:
 
 
 def _iter_handler_code(rules: ExchangeRules) -> Iterator[tuple[str, str, str]]:
-    """Включённые обработчики и тексты алгоритмов: адрес, событие, текст."""
+    """Включённые обработчики и тексты алгоритмов: адрес, событие, код, который исполняется."""
+    return ((address, event, live_code(text)) for address, event, text in _handler_texts(rules))
+
+
+def _handler_texts(rules: ExchangeRules) -> Iterator[tuple[str, str, str]]:
     for tag in _event_tags("exchange_rules"):
         text = _event(rules, tag)
         if text.strip():
@@ -1623,7 +1508,8 @@ def _check_incoming(
                 continue
             own = _expand(_own_handler(node), algorithms)
             own_code = strip_comments(own.code)
-            if _assigns_value(own_code, node):
+            bypass = _bypasses_reading(node, graph.flow)
+            if bypass.answer == "always":
                 continue
             # Свойство поиска читается до `ПриВыгрузке` ПКО (БСП:826 против БСП:941).
             filling = filling_link if _is_search_pks(node) else filling_object
@@ -1643,17 +1529,24 @@ def _check_incoming(
                 continue
             # Свойство не из узла «Ссылка» читается только при выгрузке объекта целиком.
             # По ссылке `ВыгрузитьПоПравилу` возвращается раньше (БСП:881–889).
-            if not _is_search_pks(node) and not _pko_is_called(calls, pko.code):
-                whole = _exported_as_object(rules, pko, graph)
+            if not _is_search_pks(node):
+                whole = graph.exported_whole(pko.code)
                 if whole is None:
                     report.skip(
                         INCOMING_KEY,
-                        f"{address}: не видно, выгружается ли объект целиком — "
-                        "свойство вне узла «Ссылка» иначе не читается",
+                        f"{address}: не видно, выгружается ли объект целиком, — свойство вне узла "
+                        f"«Ссылка» иначе не читается ({graph.mode_reason(pko.code)})",
                     )
                     continue
                 if not whole:
                     continue
+            if bypass.answer == "unknown":
+                report.skip(
+                    INCOMING_KEY,
+                    f"{address}: ключа «{key}» не видно, но обработчик может задать значение или "
+                    f"отказаться от свойства до чтения, — {bypass.reason}",
+                )
+                continue
             if own.opaque or around.opaque:
                 report.skip(
                     INCOMING_KEY,
@@ -1677,50 +1570,85 @@ def _check_incoming(
             )
 
 
-# `ПриВыгрузке` идёт после записи атрибута `РежимЗаписи` (БСП:924–930, затем БСП:941).
-# `ПриЗагрузке` — до выбора режима (БСП:10622–10655, решение — БСП:11051).
-_PKO_POSTING_EVENTS = ("ПередВыгрузкой", "ПередЗагрузкой", "ПриЗагрузке", "ПослеЗагрузки")
+# Исполнитель сравнивает режим с этими строками; при любом другом значении, в том числе
+# `РежимЗаписиДокумента.Проведение`, решает `Объект.Проведен` (БСП381:10590–10622).
+_POSTING_MODES = frozenset({"Проведение", "ОтменаПроведения", "Запись"})
+_MODE_NOT_TEXT = (
+    "; «РежимЗаписи» задан, но исполнитель сравнивает его со строками «Проведение», "
+    "«ОтменаПроведения» и «Запись», другое значение не действует"
+)
+# Ключ до обработчиков — имя ПКО (БСП:424).
+_OWN_KEY = Value("text", "\0")
+_TEXT, _MODULES, _NO_ANSWER = "text", "modules", ""
 
 
-def _quoted(names: list[str]) -> str:
-    return ", ".join(f"«{name}»" for name in names)
+def _executes(connection: sqlite3.Connection) -> str:
+    """Что исполняет база стороны: текст правил, свои процедуры или не видно."""
+    found = handler_modules(connection)
+    if found is None or found.mode == UNKNOWN:
+        return _NO_ANSWER
+    return _MODULES if found.mode == MODULE else _TEXT
 
 
-def _posting_modes(events: dict[str, str], algorithms: dict[str, str]) -> tuple[str, list[str]]:
-    """`sets` — хотя бы одно событие задаёт режим; иначе `opaque` с именами непрозрачных."""
-    opaque: list[str] = []
-    for name, text in events.items():
-        if not text.strip():
-            continue
-        mode = _posting_mode(text, algorithms)
-        if mode == "sets":
-            return "sets", []
-        if mode == "opaque":
-            opaque.append(name)
-    if opaque:
-        return "opaque", opaque
-    return "clear", []
+_MODE_UNKNOWN = "неизвестно, исполняет база текст правил или процедуры своих обработок"
 
 
-def _posting_mode(text: str, algorithms: dict[str, str]) -> str:
-    """`sets` — режим или `Проведен` заданы; `opaque` — не разобрать; `clear` — не заданы."""
-    expanded = _expand(text, algorithms)
-    code = strip_comments(expanded.code)
-    if _sets_posting(code):
-        return "sets"
-    if expanded.opaque or _DYNAMIC_OBJECT.search(bsl_code(code)):
-        return "opaque"
-    return "clear"
+def _hidden(states: Iterable[State]) -> str:
+    """Почему значения не видно хотя бы на одном пути; видно везде — пустая строка."""
+    return next(iter(sorted(v.why() for state in states for v in state if not v.known)), "")
 
 
-def _sets_posting(code: str) -> bool:
-    if _assigned(_POSTED_ASSIGN, code):
-        return True
-    for match in statement_matches(_MODE_ASSIGN, code):
-        rhs = _rhs(match.group(1))
-        if rhs and rhs != '""':
-            return True
-    return False
+def _posting(pko: Node, rules: ExchangeRules, flow: HandlerFlow, executes: str) -> Verdict:
+    """Всегда ли обработчики решают, проводить ли документ: режимом записи или `Проведен`.
+
+    Режим проходит события выгрузки, атрибут узла и события до чтения объекта. Дальше его видит
+    только текст правил: процедуры `ПриЗагрузке` и `ПослеЗагрузки` этого параметра не получают
+    (БСП381:511–512, 886, 10135, 10175–10210, 10532–10550, 14539–14582).
+    """
+    start = {"режимзаписи": Value("text", ""), "объект.проведен": UNDEFINED, "отказ": FALSE}
+    names = tuple(start)
+    states = frozenset({tuple(start.values())})
+    before = [
+        *flow.export_events(pko),
+        (_event(rules, "ПередЗагрузкойОбъекта"), "ПередЗагрузкойОбъекта"),
+        (str(pko.get("ПередЗагрузкой")), "ПередЗагрузкой"),
+    ]
+    after = [
+        (str(pko.get("ПриЗагрузке")), "ПриЗагрузке"),
+        (_event(rules, "ПослеЗагрузкиОбъекта"), "ПослеЗагрузкиОбъекта"),
+        (str(pko.get("ПослеЗагрузки")), "ПослеЗагрузки"),
+    ]
+
+    def run(events: list[tuple[str, str]], rows: frozenset[State], local: bool) -> frozenset[State]:
+        for text, title in events:
+            found: set[State] = set()
+            for row in rows:
+                for mode, posted, refuse in flow.event(text, title, names, {row}):
+                    # Отказ от объекта: записывать нечего, путь ни о чём не говорит.
+                    if refuse.truth is not True:
+                        found.add((row[0] if local else mode, posted, FALSE))
+            rows = frozenset(found)
+        return rows
+
+    def done(state: State) -> bool | None:
+        mode, posted, _refuse = state
+        by_mode = mode.text in _POSTING_MODES if mode.known else None
+        by_field = None if posted.kind == "unread" else bool(posted.place)
+        return any_done(by_mode, by_field)
+
+    states = run(before, states, False)
+    answers: dict[bool, Verdict] = {}
+    for local in (False, True):
+        rows = run(after, states, local)
+        found = verdict(rows, done)
+        if found.answer == "never" and any(
+            mode.kind == "given" or mode.text for mode, _p, _r in rows
+        ):
+            found = Verdict("never", _MODE_NOT_TEXT)
+        answers[local] = found
+    if executes != _NO_ANSWER or answers[True] == answers[False]:
+        return answers[executes == _MODULES]
+    return Verdict("unknown", _MODE_UNKNOWN)
 
 
 def _conducted_pks(pko: Node) -> bool:
@@ -1749,7 +1677,8 @@ def _postable(pko: Node, target: Structure) -> bool:
 def _predefined_search(pko: Node, algorithms: dict[str, str]) -> bool | None:
     """Дойдёт ли поиск до имени предопределённого помимо ПКЗ.
 
-    `None` — обработчик поиска непрозрачен. При синхронизации по идентификатору без
+    `None` — обработчик поиска непрозрачен или сам работает с предопределёнными: найдёт ли он
+    элемент, по тексту не решить. При синхронизации по идентификатору без
     «продолжить поиск» поля и обработчик не вызываются (БСП:8856–8858).
     """
     sync = pko.get("СинхронизироватьПоИдентификатору") is True
@@ -1759,9 +1688,7 @@ def _predefined_search(pko: Node, algorithms: dict[str, str]) -> bool | None:
     if _predefined_search_pks(pko):
         return True
     expanded = _expand(str(pko.get("ПоследовательностьПолейПоиска")), algorithms)
-    if _PREDEFINED_MARK.search(bsl_code(expanded.code)):
-        return True
-    if expanded.opaque:
+    if _PREDEFINED_MARK.search(bsl_code(expanded.code)) or expanded.opaque:
         return None
     return False
 
@@ -1782,88 +1709,35 @@ def _predefined_search_pks(pko: Node) -> bool:
     return False
 
 
-def _predefined_name_assigned(
-    pko: Node, rules: ExchangeRules, algorithms: dict[str, str]
-) -> bool | None:
-    """Задан ли `ИмяПредопределенногоЭлемента` до записи узла «Ссылка».
+def _predefined_name(pko: Node, flow: HandlerFlow, executes: str) -> Verdict:
+    """Всегда ли `ИмяПредопределенногоЭлемента` задано до записи узла «Ссылка».
 
-    `None` — присваивание есть, но правая часть непрозрачна. `ПриВыгрузке` выполняется
-    после этого блока (БСП:705, затем БСП:941) и имя в узел уже не кладёт.
+    `ПриВыгрузке` выполняется после этого блока (БСП:705, затем БСП:941) и имя в узел уже не
+    кладёт. Процедурам обработок переменная не передаётся: присваивание в них ничего не меняет
+    (БСП381:14357–14401).
     """
-    text = join_code((str(pko.get("ПередВыгрузкой")), _event(rules, "ПередКонвертациейОбъекта")))
-    expanded = _expand(text, algorithms)
-    code = strip_comments(expanded.code)
-    assigned = False
-    for match in statement_matches(_PREDEFINED_ASSIGN, code):
-        rhs = _rhs(match.group(1))
-        if rhs and rhs.casefold() != "неопределено":
-            assigned = True
-    if assigned:
-        return True
-    if expanded.opaque and _assigned(_PREDEFINED_ASSIGN, code):
-        return None
-    return False
+    states = flow.chain(flow.export_events(pko), {"имяпредопределенногоэлемента": UNDEFINED})
+    found = verdict(states, lambda state: given(state[0]))
+    if found.answer == "never" or executes == _TEXT:
+        return found
+    return Verdict("never") if executes == _MODULES else Verdict("unknown", _MODE_UNKNOWN)
 
 
-def _creates_predefined_copy(
-    rules: ExchangeRules, pko: Node, graph: CallGraph | None = None
-) -> bool | None:
+def _creates_predefined_copy(pko: Node, whole: bool | None) -> bool | None:
     """Создаст ли приёмник новый элемент, если имени предопределённого в сообщении нет.
 
-    `None` — не видно, уходит ли объект целиком. Ссылка с GUID не создаёт элемент
-    (БСП:8736, БСП:8884–8888, БСП:9054–9056). `НеСоздаватьЕслиНеНайден` гасит создание
+    `None` — зависит от того, уходит ли объект целиком, а этого не видно. Ссылка с GUID не создаёт
+    элемент (БСП:8736, БСП:8884–8888, БСП:9054–9056). `НеСоздаватьЕслиНеНайден` гасит создание
     и у основного объекта (БСП:8837, БСП:9058). `ПродолжитьПоиск` с обычным свойством
     поиска доходит до шага 5 раньше создания (БСП:8856 не срабатывает, БСП:9018).
     """
     if pko.get("НеСоздаватьЕслиНеНайден") is True:
         return False
-    whole = _exported_as_object(rules, pko, graph)
-    if whole is None:
-        return None
-    sync = pko.get("СинхронизироватьПоИдентификатору") is True
-    continue_search = pko.get("ПродолжитьПоискПоПолямПоискаЕслиПоИдентификаторуНеНашли") is True
-    if sync and not whole:
+    if pko.get("ПродолжитьПоискПоПолямПоискаЕслиПоИдентификаторуНеНашли") is True and (
+        _ordinary_search_pks(pko)
+    ):
         return False
-    if continue_search and _ordinary_search_pks(pko):
-        return False
-    if sync and not continue_search:
-        return True
-    return whole or not sync
-
-
-def _exported_as_object(
-    rules: ExchangeRules, pko: Node, graph: CallGraph | None = None
-) -> bool | None:
-    """Уходит ли ПКО узлом `<Объект>`, а не только `<Ссылка>`.
-
-    `None` — у ссылающейся ПКС непрозрачный обработчик с `ВыгрузитьОбъект`.
-    """
-    code = pko.code.strip()
-    folded = code.casefold()
-    graph = graph or build_call_graph(rules)
-    if any(edge.target.casefold() == folded and edge.whole for edge in graph.edges):
-        return True
-    for owner in rules.pko():
-        if _disabled(owner):
-            continue
-        properties = owner.child("Свойства")
-        if properties is None:
-            continue
-        for edge in graph.edges:
-            if edge.target.casefold() != folded or not edge.address.startswith(
-                f"{rule_address(owner)} / ПКС "
-            ):
-                continue
-            node = graph.index[edge.address][0]
-            handlers = join_code(str(node.get(name)) for name in ("ПередВыгрузкой", "ПриВыгрузке"))
-            masked = bsl_code(handlers)
-            if _assigned(_EXPORT_WHOLE, handlers):
-                return True
-            if _EXECUTE_OPAQUE.search(masked) and re.search(
-                r"(?<![\w.])ВыгрузитьОбъект\b", masked, re.IGNORECASE
-            ):
-                return None
-    return False
+    return whole if pko.get("СинхронизироватьПоИдентификатору") is True else True
 
 
 def _ordinary_search_pks(pko: Node) -> bool:
@@ -1924,11 +1798,6 @@ def _filling(
     return _combine(parts, algorithms)
 
 
-def _pko_is_called(calls: list[tuple[str, str, str]], pko_code: str) -> bool:
-    folded = pko_code.strip().casefold()
-    return any(name.casefold() == folded for name, _incoming, _handler in calls)
-
-
 def _incoming_from_call(calls: list[tuple[str, str, str]], pko_code: str, key: str) -> str:
     """`present` — ключ виден в тексте вызова; `opaque` — входящие переданы, ключ не виден.
 
@@ -1973,9 +1842,10 @@ def _parent_index(
         direct = {id(item) for item in properties.items}
         seen: dict[str, bool] = {}
         for edge in graph.edges:
-            if edge.kind not in ("field", "type_lookup") or not edge.address.startswith(
-                f"{rule_address(pko)} / ПКС "
-            ):
+            # Связь без вызова данных не передаёт.
+            if edge.kind not in ("field", "type_lookup") or not edge.mode.variants:
+                continue
+            if not edge.address.startswith(f"{rule_address(pko)} / ПКС "):
                 continue
             node = graph.index[edge.address][0]
             code = edge.target
@@ -2006,25 +1876,29 @@ def _own_handler(node: Node) -> str:
     return str(node.get("ПередВыгрузкой"))
 
 
-def _assigns_value(code: str, node: Node) -> bool:
-    """Чтение входящих не выполняется: значение, отказ, пусто или выражение заданы до него.
+def _bypasses_reading(node: Node, flow: HandlerFlow) -> Verdict:
+    """Всегда ли обработчик сам решает до чтения входящих: значение, отказ, пусто или выражение.
 
+    Исполнитель читает входящие, пока `Значение` — `Неопределено` (БСП381:11502–11506), поэтому
+    вычисленное значение не доказывает, что чтения не будет.
     ПКС: `Значение` (БСП:12071), `Отказ` (БСП:12958), `Пусто` и `Выражение` (БСП:13019–13029).
     Группа: `КоллекцияОбъектов` (БСП:11715) и `Отказ` (БСП:11591).
     """
-    if _assigned(_BYPASS_TRUE, code):
-        return True
-    pattern = _COLLECTION_ASSIGN if node.kind.name == "pks_group" else _VALUE_ASSIGN
-    for match in statement_matches(pattern, code):
-        rhs = _rhs(match.group(1))
-        if rhs and rhs != "Неопределено":
-            return True
-    if node.kind.name == "pks":
-        for match in statement_matches(_EXPRESSION_ASSIGN, code):
-            rhs = _rhs(match.group(1))
-            if rhs and rhs != "Неопределено":
-                return True
-    return False
+    if node.kind.name == "pks_group":
+        title = "ПередОбработкойВыгрузки"
+        start = {"отказ": FALSE, "коллекцияобъектов": UNDEFINED}
+        flags = 1
+    else:
+        title = "ПередВыгрузкой"
+        start = {"отказ": FALSE, "пусто": FALSE, "значение": UNDEFINED, "выражение": UNDEFINED}
+        flags = 2
+    return verdict(
+        flow.chain([(_own_handler(node), title)], start),
+        lambda state: any_done(
+            *(value.truth is True if value.known else None for value in state[:flags]),
+            *(given(value) for value in state[flags:]),
+        ),
+    )
 
 
 def _incoming_key(node: Node) -> str:
@@ -2238,7 +2112,6 @@ def _merge_name(earlier: str, later: str) -> str:
     return "none"
 
 
-_REACH_CACHE: dict[tuple[str, str], str] = {}
 _NAME_CACHE: dict[str, bool] = {}
 
 
@@ -2275,73 +2148,6 @@ def _may_set_pko_name(text: str, algorithms: dict[str, str], seen: set[str]) -> 
         if cached:
             return True
     return False
-
-
-def _assigns_literal(code: str, name: str, accepted: frozenset[str]) -> bool:
-    return any(rhs.casefold() in accepted for rhs in _assign_rhs(code, name))
-
-
-def _scan_assignment(
-    text: str, algorithms: dict[str, str], name: str, accepted: frozenset[str]
-) -> str:
-    """`hit` — присваивание литерала; `opaque` — код не виден; `none` — присваивания нет.
-
-    Тело алгоритма читается, только если в нём есть имя или вызов, и один раз на
-    проверку: один и тот же алгоритм из многих обработчиков повторно не обходится.
-    """
-    return _scan_chunks(text, algorithms, name.casefold(), accepted, set())
-
-
-def _scan_chunks(
-    text: str,
-    algorithms: dict[str, str],
-    folded: str,
-    accepted: frozenset[str],
-    seen: set[str],
-) -> str:
-    opaque = False
-    stack = [text]
-    while stack:
-        chunk = stack.pop()
-        lowered = chunk.casefold()
-        mentions = folded in lowered
-        calls = "алгоритм" in lowered or "выполнить" in lowered
-        if not mentions and not calls:
-            continue
-        cleaned = strip_comments(chunk)
-        if mentions and any(rhs.casefold() in accepted for rhs in _assign_rhs(cleaned, folded)):
-            return "hit"
-        if not calls:
-            continue
-        masked = bsl_code(cleaned)
-        # Литерал `Выполнить("…")` исполняется как код — так же, как в `_expand`.
-        stack.extend(tokens(m.group(1))[0].value for m in code_matches(_EXECUTE_STRING, chunk))
-        pending = _ALGORITHM_EXECUTE.sub(
-            lambda match: "" if match.group(1).casefold() in algorithms else match.group(0),
-            masked,
-        )
-        if _EXECUTE_OPAQUE.search(pending):
-            opaque = True
-        for match in _ALGORITHM.finditer(masked):
-            key = match.group(1).casefold()
-            if key in seen:
-                continue
-            state = _REACH_CACHE.get((folded, key))
-            if state is None or state == "open":
-                if state == "open":
-                    continue
-                body = algorithms.get(key)
-                if body is None:
-                    state = "opaque"
-                else:
-                    _REACH_CACHE[(folded, key)] = "open"
-                    state = _scan_chunks(body, algorithms, folded, accepted, seen | {key})
-                    _REACH_CACHE[(folded, key)] = state
-            if state == "hit":
-                return "hit"
-            if state == "opaque":
-                opaque = True
-    return "opaque" if opaque else "none"
 
 
 def _text_opaque(expanded: _Text, algorithms: dict[str, str]) -> bool:

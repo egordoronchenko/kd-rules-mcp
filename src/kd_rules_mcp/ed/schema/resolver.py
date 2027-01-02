@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
+from kd_rules_mcp.dump_names import dump_name
+
 from .errors import (
     EdSchemaConflictError,
     EdSchemaProfileMismatchError,
@@ -66,7 +68,7 @@ def load_schema(
         binary = input_path
         if input_path.suffix.lower() == ".xml":
             meta = metadata(input_path)
-            binary = input_path.parent / meta[0] / "Ext" / "Package.bin"
+            binary = input_path.parent / dump_name(meta[0]) / "Ext" / "Package.bin"
             account(meta[3])
         prior = next((p for p in packages if p.sources[0].path == str(binary.resolve())), None)
         if prior is not None:

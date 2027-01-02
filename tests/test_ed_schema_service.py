@@ -16,6 +16,8 @@ from kd_rules_mcp.errors import (
 from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.service import ed_schema as service_module
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/ed/schema"
 
 

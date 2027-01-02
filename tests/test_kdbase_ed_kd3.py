@@ -601,6 +601,50 @@ def test_dry_run_with_known_loss_and_break_is_incomplete(
     assert "Своя" in out and "ИТОГ ПРОГНОЗ НЕПОЛОН" in out and "ИТОГ РАЗЛИЧИЯ" not in out
 
 
+def _plain_pko(name: str) -> str:
+    return (
+        f"Процедура ДобавитьПКО_{name}(ПравилаКонвертации)\n"
+        "\tПравилоКонвертации = ОбменДаннымиXDTOСервер."
+        "ИнициализироватьПравилоКонвертацииОбъекта(ПравилаКонвертации);\n"
+        f'\tПравилоКонвертации.ИмяПКО = "{name}";\n'
+        "\tПравилоКонвертации.ОбъектДанных = Метаданные.Справочники.Образец;\n"
+        '\tПравилоКонвертации.ОбъектФормата = "Catalog.Sample";\n'
+        "КонецПроцедуры\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra", "names", "reason"),
+    [
+        (
+            "#Область Алгоритмы\n" + _plain_pko("Проба") + "#КонецОбласти\n",
+            ("Проба",),
+            "за алгоритм",
+        ),
+        (
+            _plain_pko("Я" * 50 + "1") + _plain_pko("Я" * 50 + "2"),
+            ("Я" * 50 + "1", "Я" * 50 + "2"),
+            "под кодом «" + "Я" * 50 + "»",
+        ),
+    ],
+    ids=["algorithm", "same_code"],
+)
+def test_dry_run_with_unknown_loader_direction_is_incomplete(
+    extra: str,
+    names: tuple[str, ...],
+    reason: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Загрузка не прервётся, но направление ПКО у загрузчика неизвестно: прогноз неполон."""
+    code, out = _dry_run(f"{pilot()}\n{extra}", tmp_path, capsys)
+    gaps = [line for line in out.splitlines() if line.startswith("ПРОГНОЗ НЕПОЛОН ")]
+    assert code == 1 and "ИТОГ ПРОГНОЗ НЕПОЛОН" in out
+    assert len(gaps) == len(names) and all(reason in line for line in gaps)
+    assert all(f"ПКО «{name}»" in line for name, line in zip(names, gaps, strict=True))
+    assert "процедуры: нет" not in out
+
+
 @pytest.mark.parametrize(
     ("name", "reason"),
     [

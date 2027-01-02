@@ -15,6 +15,8 @@ from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.validation.address import pks_candidates, pks_segments
 from tests.test_authoring_correspondent import _DOCUMENT, _rules
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 EXCHANGE = DATA / "exchange_rules.xml"
 REGISTRATION = DATA / "registration_rules.xml"

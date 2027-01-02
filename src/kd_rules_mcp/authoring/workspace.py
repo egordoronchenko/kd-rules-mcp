@@ -24,7 +24,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 from kd_rules_mcp.authoring.history import (
     HISTORY_DIR,
@@ -72,6 +72,15 @@ _COMPATIBILITY = "РежимСовместимостиСБСП20"
 _CODE_LENGTH = 40
 
 
+class ValidationInputs(NamedTuple):
+    """С чем правила проверялись последний раз; `rules_save` без параметров повторяет то же."""
+
+    source_structure: str | None = None
+    target_structure: str | None = None
+    exchange_project_id: str | None = None
+    exchange_plan: str | None = None
+
+
 @dataclass(eq=False, slots=True)
 class RulesProject:
     """Открытый рабочий проект: документ в памяти, пути и признак несохранённых правок.
@@ -86,9 +95,9 @@ class RulesProject:
     Пустая строка — файл проекту известен, а его содержимое нет.
     `handlers` — карта строк последнего `handlers_export`.
     `private` — копия по запросу: свой документ того же файла, путь общего проекта не занимает.
-    `validation_inputs` — тройка последнего успешного `rules_validate`
-    (`source_structure`, `target_structure`, `exchange_project_id`). В `meta.json` — только
-    эти идентификаторы, сами структуры в снимок не попадают; старый снимок без поля — `None`.
+    `validation_inputs` — входы последнего успешного `rules_validate` (`ValidationInputs`). В
+    `meta.json` — только идентификаторы и имя плана, сами структуры в снимок не попадают; старый
+    снимок без поля — `None`.
     """
 
     id: str
@@ -102,11 +111,16 @@ class RulesProject:
     source_size: int | None = None
     handlers: HandlerExport | None = None
     private: bool = False
-    validation_inputs: tuple[str | None, str | None, str | None] | None = None
+    validation_inputs: ValidationInputs | None = None
     # Свидетельство последнего сохранения; старый снимок без хеша не связывает файл с проектом.
     saved_sha256: str | None = None
     saved_structures: dict[str, dict[str, str]] = field(default_factory=dict)
     known_versions: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def rules_path(self) -> Path | None:
+        """Файл этих правил: откуда открыты, а у созданных с нуля — куда сохранены."""
+        return self.source_path or self.saved_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,13 +535,11 @@ class RulesWorkspace:
         project.handlers = export
         self.snapshot(project_id)
 
-    def remember_validation(
-        self, project_id: str, inputs: tuple[str | None, str | None, str | None]
-    ) -> None:
-        """Запоминает тройку структур последнего `rules_validate` и пишет её в снимок.
+    def remember_validation(self, project_id: str, inputs: ValidationInputs) -> None:
+        """Запоминает входы последнего `rules_validate` и пишет их в снимок.
 
-        Та же тройка — ничего не пишется. Иначе переписывается только `meta.json`, если
-        `rules.xml` снимка уже есть: перезаписывать правила ради трёх идентификаторов незачем.
+        Те же входы — ничего не пишется. Иначе переписывается только `meta.json`, если
+        `rules.xml` снимка уже есть: перезаписывать правила ради нескольких имён незачем.
         """
         project = self.get(project_id)
         if project.validation_inputs == inputs:
@@ -1050,7 +1062,7 @@ def _saved_version(saved_sha256: str | None) -> str:
     return version if _SHA256.fullmatch(version) else _UNKNOWN_VERSION
 
 
-_INPUT_KEYS = ("source_structure", "target_structure", "exchange_project_id")
+_INPUT_KEYS = ValidationInputs._fields
 
 
 def _meta_structures(value: object) -> dict[str, dict[str, str]]:
@@ -1066,10 +1078,8 @@ def _meta_structures(value: object) -> dict[str, dict[str, str]]:
     }
 
 
-def _meta_inputs(
-    value: object, directory: Path
-) -> tuple[str | None, str | None, str | None] | None:
-    """Тройка структур последней проверки из `meta.json`. Нет поля — `None`.
+def _meta_inputs(value: object, directory: Path) -> ValidationInputs | None:
+    """Входы последней проверки из `meta.json`. Нет поля — `None`.
 
     Неверная форма не мешает восстановлению проекта: предупреждение в лог и `None`.
     Пустая строка — сторона не задана.
@@ -1080,8 +1090,7 @@ def _meta_inputs(
     if items is None or any(item is not None and not isinstance(item, str) for item in items):
         logger.warning("Снимок %s: validation_inputs не разобран, проверка без структур", directory)
         return None
-    source, target, exchange = (item or None for item in items)
-    return source, target, exchange
+    return ValidationInputs(*(item or None for item in items))
 
 
 def _dump_meta(project: RulesProject) -> bytes:

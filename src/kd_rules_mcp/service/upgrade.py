@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, cast
 
+from kd_rules_mcp.authoring.workspace import ValidationInputs
 from kd_rules_mcp.kd2.model import RegistrationRules
 from kd_rules_mcp.service.base import ServiceBase
 from kd_rules_mcp.service.checks import validation_report
@@ -75,7 +76,7 @@ class UpgradeMixin(ServiceBase):
                     f"Параметр {name} не используется: правила регистрации проверяются "
                     "по структуре источника"
                 )
-            old_source, old_target, exchange_id = self._old_inputs(
+            old_source, old_target, exchange_id, plan = self._old_inputs(
                 project, source_structure, target_structure, exchange_project_id
             )
             _refuse_new_sides(old_source, old_target, new_source_structure, new_target_structure)
@@ -83,13 +84,11 @@ class UpgradeMixin(ServiceBase):
             new_target = new_target_structure or old_target
             with self._upgrade_sides(old_source, old_target, new_source, new_target) as sides:
                 old_src, old_tgt, new_src, new_tgt = sides
-                paired = self._paired(document, exchange_id, project.source_path)
-                old_report = validation_report(
-                    document, old_src, old_tgt, project.source_path, paired
-                )
-                new_report = validation_report(
-                    document, new_src, new_tgt, project.source_path, paired
-                )
+                paired = self._paired(document, exchange_id, project.rules_path)
+                # План, пропавший из новой структуры, — находка сравнения, а не отказ.
+                clues = self._plan_clues(document, paired, project.rules_path, plan)
+                old_report = validation_report(document, old_src, old_tgt, clues, paired)
+                new_report = validation_report(document, new_src, new_tgt, clues, paired)
                 diffs = {
                     SOURCE: _side_diff(old_src, new_src),
                     TARGET: _side_diff(old_tgt, new_tgt),
@@ -175,8 +174,9 @@ class UpgradeMixin(ServiceBase):
         source_structure: str | None,
         target_structure: str | None,
         exchange_project_id: str | None,
-    ) -> tuple[str | None, str | None, str | None]:
-        source, target, exchange, dropped = RulesMixin._validation_inputs(
+    ) -> ValidationInputs:
+        """Прежние структуры; план последней проверки остаётся и при явно переданных."""
+        inputs, dropped = RulesMixin._validation_inputs(
             cast(RulesMixin, self),
             project,
             source_structure,
@@ -186,7 +186,8 @@ class UpgradeMixin(ServiceBase):
         if dropped:
             names = ", ".join(dropped)
             raise ValueError(f"Запомненная структура отброшена: {names}")
-        return source, target, exchange
+        last = project.validation_inputs
+        return inputs if last is None else inputs._replace(exchange_plan=last.exchange_plan)
 
     @contextmanager
     def _upgrade_sides(

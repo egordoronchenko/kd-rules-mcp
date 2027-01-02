@@ -14,6 +14,8 @@ from kd_rules_mcp.validation.ed_links import validate_links
 from tests.test_ed_layers import ROOT, _overlay
 from tests.test_validation_ed_links import _pod_handler
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 MODULE = "CommonModules/МенеджерДемо/Ext/Module.bsl"
 ADDED_RULE = """&После("ЗаполнитьПравилаКонвертацииОбъектов")
 Процедура Доп_Правила(НаправлениеОбмена, ПравилаКонвертации)

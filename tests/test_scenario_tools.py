@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,23 @@ def test_save_only_in_writable_folders(stand: Stand, tmp_path: Path) -> None:
     (tmp_path / "rules").mkdir()
     saved = stand.service.live_scenario_save(str(tmp_path / "rules" / "x.scenario.json"), reuse())
     assert Path(saved["path"]).exists()
+
+
+def test_file_from_rules_folder_runs_under_another_path(stand: Stand, tmp_path: Path) -> None:
+    """Та же папка правил на другой машине: файл не меняется, меняется только путь к папке."""
+    here, there = tmp_path / "rules", tmp_path / "другая машина" / "Правила"
+    here.mkdir()
+    shutil.copy(stand.folder / "rules.xml", here)
+    stand.service.settings.rules_dirs["source"] = here
+    name = "check.scenario.json"
+    document = reuse(rules={"path": "rules.xml", "pko": "Элемент"})
+    stand.service.live_scenario_save(str(here / name), document, True)
+    there.parent.mkdir()
+    here.rename(there)
+    stand.service.settings.rules_dirs["source"] = there
+    stand.path = str(there / name)
+    report = stand.apply(stand.preview())
+    assert report["verdict"] == "passed", report
 
 
 def test_relative_path_is_the_same_for_save_and_run(stand: Stand) -> None:

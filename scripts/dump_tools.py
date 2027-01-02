@@ -24,7 +24,7 @@ import build_packs
 from mcp import Client
 
 from kd_rules_mcp.console import utf8_stdout
-from kd_rules_mcp.errors import ScenarioFormatError
+from kd_rules_mcp.errors import SampleFormatError, ScenarioFormatError
 from kd_rules_mcp.server import (
     EFFECTS,
     ERROR_CODES,
@@ -90,6 +90,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     ),
     "Reference": ("reference_get", "reference_search"),
     "Workspace files": ("workspace_list", "download_link", "upload_link"),
+    "Ready extracts": ("data_compare",),
     "Registration and correspondent rules": (
         "registration_build",
         "registration_retarget",
@@ -99,7 +100,10 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "live_base_check",
         "live_status",
         "live_format_support",
+        "live_data_read",
         "live_data_compare",
+        "live_exchange_log",
+        "live_data_profile",
         "live_rules_dump",
         "live_rules_check",
         "live_registration_check",
@@ -138,6 +142,10 @@ GROUPS: dict[str, tuple[str, ...]] = {
 # Что значат дополнительные поля JSON ошибки (`error_payload` в server.py).
 EXTRA_FIELDS = {
     "path": "place inside the scenario file, empty for the whole file",
+    "side": "«источник» or «приёмник»",
+    "record": "record number, from 1",
+    "column": "column name",
+    "types": "ready `types` for a key column",
     "reason": "what is wrong there",
     "matched": "rules selected by keys or filter",
     "preview_hash": "hash of the current batch; pass it as expected_preview_hash",
@@ -220,10 +228,17 @@ def _group_effects(names: tuple[str, ...]) -> str:
     return ", ".join(f"`{effect}`" for effect in EFFECTS if effect in found)
 
 
+# Аргументы ошибок, которым одного текста мало: по ним видны дополнительные поля ответа.
+SAMPLES: dict[type[Exception], tuple[Any, ...]] = {
+    ScenarioFormatError: ("…", "…"),
+    SampleFormatError: ("…", dict.fromkeys(("side", "record", "column", "types"), "…")),
+}
+
+
 def _error_rows(service: Kd2Service) -> list[str]:
     lines = ["| Code | Class | When | Extra fields |", "|---|---|---|---|"]
     for kind, code in ERROR_CODES:
-        sample = kind("…", "…") if kind is ScenarioFormatError else kind("…")
+        sample = kind(*SAMPLES.get(kind, ("…",)))
         extra = sorted(set(error_payload(sample, service)) - {"code", "message"})
         fields = ", ".join(f"`{name}` — {EXTRA_FIELDS.get(name, '')}" for name in extra) or "—"
         doc = WHEN.get(code) or (kind.__doc__ or "").strip().splitlines()[0]

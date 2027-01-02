@@ -1,8 +1,9 @@
 """Общее состояние сервиса: кэш структур, рабочая папка, пути и блокировка правок."""
 
+import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -22,18 +23,31 @@ from kd_rules_mcp.projects import (
     load_catalog,
     load_local,
     project_rules_dirs,
+    resolve,
 )
-from kd_rules_mcp.service.paths import Settings, _is_absolute
+from kd_rules_mcp.service.paths import Settings, _is_absolute, long_name, plain_path
 from kd_rules_mcp.service.views import counts, edit_view
 from kd_rules_mcp.structures.handler_modules import ABSENT, HandlerModules
 from kd_rules_mcp.structures.store import LoadResult, StructureStore
-from kd_rules_mcp.validation.exchange_plan import plan_name_from_path
+from kd_rules_mcp.validation.rules_plan import PlanClues, plan_clues
 
 # По выгрузке не видно, что сделано с расширением в базе.
 _EXTENSION_NOTE = (
     "по выгрузке не видно, включено ли расширение, снят ли у него безопасный режим и включена ли в "
     "правилах отладка обработчиков (при ней исполняются процедуры обработки)"
 )
+
+
+NOT_CONNECTED = (
+    "вне подключённых папок: сервер читает только рабочую папку, папки проектов "
+    "(`project_list`) и папки живых правил. Подключите папку проекта в projects.local.yaml и "
+    "выполните scripts/setup_local.py, назовите папку правил в rules_dir проекта или положите "
+    "файл в рабочую папку"
+)
+
+
+def _not_connected(path: str) -> Kd2Error:
+    return Kd2Error(f"Путь «{path}» {NOT_CONNECTED}")
 
 
 def _handlers_view(handlers: HandlerModules) -> dict[str, Any]:
@@ -163,13 +177,20 @@ class ServiceBase:
                     "Правила корреспондента исполняются в другой базе: правила регистрации "
                     "этой стороны к ним не относятся — exchange_project_id не передавайте"
                 )
-            plan = plan_name_from_path(rules_path)
-            if plan and paired.exchange_plan and plan != paired.exchange_plan:
-                raise Kd2Error(
-                    f"Правила обмена лежат в плане «{plan}», а правила регистрации проекта "
-                    f"«{project_id}» — плана «{paired.exchange_plan}»"
-                )
         return paired
+
+    @staticmethod
+    def _plan_clues(
+        document: RulesDocument,
+        paired: ExchangeRules | RegistrationRules | None,
+        rules_path: Path | None,
+        asked: str | None,
+    ) -> PlanClues:
+        """Чем назван план правил; противоречие — отказ. Правила регистрации называют его сами."""
+        if isinstance(document, RegistrationRules):
+            return plan_clues(asked, document.exchange_plan)
+        registration = paired.exchange_plan if isinstance(paired, RegistrationRules) else None
+        return plan_clues(asked, registration, rules_path)
 
     def _require_structure(self, structure_id: str) -> None:
         """Структура есть в кэше; иначе ошибка со списком загруженных."""
@@ -212,21 +233,62 @@ class ServiceBase:
         return conn
 
     def _read_path(self, path: str) -> Path:
+        """Путь из запроса — единственный ответ на вопрос «можно ли его читать».
+
+        Относительный путь — от рабочей папки. Отказ не говорит, есть ли там файл.
+        """
+        local = self._connected_path(path)
+        if local is None:
+            raise _not_connected(path)
+        if not local.exists():
+            raise Kd2Error(f"Файл не найден: «{path}»")
+        return local
+
+    def _connected_path(self, path: str) -> Path | None:
+        """Путь из запроса в подключённой папке или `None`: его читать нельзя."""
         local = self._local(path)
         if local is None:
-            raise Kd2Error(
-                f"Путь «{path}» серверу не виден: папка не подключена (projects.local.yaml → "
-                "scripts/setup_local.py)"
-            )
-        if not local.exists():
-            # Внутренний путь контейнера агенту не показываем: остаётся путь, который он передал.
-            if self._inside_connected(local):
-                raise Kd2Error(f"Файл не найден: «{path}»")
-            raise Kd2Error(
-                f"Путь «{path}» не найден: путь не входит в подключённые папки проектов "
-                "(`project_list`)"
-            )
-        return local
+            return None
+        if not _is_absolute(path):
+            local = self.workspace.root / local
+        local = long_name(Path(os.path.normpath(local.absolute())))
+        return local if self._connected(local) else None
+
+    def _readable(self, path: Path) -> Path:
+        """То же для пути сервера: файл, выбранный в папке, или путь, запомненный раньше."""
+        if not self._connected(path):
+            raise _not_connected(self._host_text(os.fspath(path)))
+        return path
+
+    def _connected(self, path: Path) -> bool:
+        """Сначала сама запись пути, без обращения к диску, затем — куда ведут ссылки."""
+        written = Path(os.path.normpath(path.absolute()))
+        if not any(
+            written.is_relative_to(root)
+            for given in self._connected_roots()
+            for root in (os.path.normpath(given.absolute()), given.resolve())
+        ):
+            return False
+        try:
+            real = written.resolve()
+        except (OSError, RuntimeError, ValueError):  # Петля ссылок или невозможное имя.
+            return False
+        return any(real.is_relative_to(given.resolve()) for given in self._connected_roots())
+
+    def _connected_roots(self) -> Iterator[Path]:
+        """Откуда сервер читает. Каталог — последним: его ошибка не закрывает рабочую папку."""
+        yield self.workspace.root
+        yield from self.settings.project_dirs.values()
+        yield from self.settings.extension_dirs.values()
+        yield from self.rules_dirs().values()
+        if not self.settings.projects_file.is_file():
+            return
+        # Выгрузки и расширения проекта владелец назвал сам, хотя бы они и лежали в стороне.
+        for project in self._catalog().projects.values():
+            folder = self.settings.project_dirs.get(project.id)
+            if folder is not None:
+                for config in project.configurations.values():
+                    yield from (resolve(folder, item) for item in (config.dump, *config.extensions))
 
     def _write_path(self, path: str) -> Path:
         if not _is_absolute(path):
@@ -262,7 +324,7 @@ class ServiceBase:
         (например, `C:\…` в Linux-контейнере вне подключённых папок), — `None`."""
         if not _is_absolute(path):
             path = normalize_relative(path)
-        local = self.settings.path_map.to_local(path)
+        local = self.settings.path_map.to_local(plain_path(path))
         if _is_absolute(path) and not local.is_absolute():
             return None
         return local
@@ -274,22 +336,6 @@ class ServiceBase:
         # Сырая строка, без Path(): контейнерный `/projects/…` на Windows иначе
         # перестаёт совпадать с картой путей.
         return self.settings.path_map.to_host(path) if path else ""
-
-    def _inside_connected(self, path: Path) -> bool:
-        """Путь лежит в рабочей папке, папке проекта или папке живых правил."""
-        resolved = path.resolve()
-        roots = [
-            self.workspace.root,
-            *self.settings.project_dirs.values(),
-            *self.rules_dirs().values(),
-        ]
-        for root in roots:
-            try:
-                resolved.relative_to(root.resolve())
-            except ValueError:
-                continue
-            return True
-        return False
 
     def _project_view(self, project: RulesProject) -> dict[str, Any]:
         document = project.document

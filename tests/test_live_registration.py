@@ -273,6 +273,7 @@ def rule(
     error: str | None = None,
     flag: str = "",
     if_needed: list[str] | _Missing | None = _MISSING,
+    unread: str | None = None,
 ) -> dict:
     stored_if_needed: list[str] | None = [] if isinstance(if_needed, _Missing) else if_needed
     return {
@@ -281,6 +282,7 @@ def rule(
         "manager": manager,
         "object_filter": object_filter,
         "node_filter": node_filter,
+        "node_filter_unread": unread,
         "nodes_by_bsp": bsp,
         "nodes_by_condition": condition,
         "modes": modes or [],
@@ -1811,3 +1813,86 @@ def test_lookup_strips_edge_spaces(service) -> None:
     )
     assert literal("15") in base.codes[0]
     assert result["lookup"]["value"] == "15"
+
+
+# --- Что из непосчитанного мешает итогу (таблица 2.4 протокола release-1-24-followups) ---------
+
+NO_COLUMN = "в этой версии БСП условия отбора узла не читаются"
+
+
+def _explained(*rules_: dict, recipients: list[str] | None, error: str | None = None) -> dict:
+    found = None if recipients is None else [{"code": code, "name": code} for code in recipients]
+    nodes = [node("A"), node("B")]
+    own = plan("П", nodes, recipients=found, error=error, detail=list(rules_))
+    payload = raw([own | {"rules": len(rules_)}])
+    return _summary(payload)["plans"][0]["explanation"]
+
+
+def test_absent_tree_column_does_not_hide_the_verdict() -> None:
+    """БСП 3.1.2: условия не читаются, а узлы БСП посчитала — ответ есть."""
+    own = rule(object_filter=[], node_filter=[], bsp=["A"], condition=["A"], unread=NO_COLUMN)
+    explanation = _explained(own, recipients=["A"])
+    assert (explanation["status"], explanation["reason"]) == ("ok", None)
+    shown = explanation["rules"][0]["node_filter"]
+    assert shown == {"conditions": [], "consistent": None, "unread": NO_COLUMN}
+    reasons = {item["code"]: item["reason"] for item in explanation["rules"][0]["nodes"]}
+    assert reasons == {"A": "условия выполнены", "B": "узел не прошёл условия"}
+    # Правило обещает узел, а его нет среди получателей: расхождение, а не «недоступно».
+    assert _explained(own, recipients=[])["status"] == "mismatch"
+    assert _explained(own, recipients=["A", "B"])["status"] == "mismatch"
+
+
+def test_absent_tree_column_and_no_calculated_nodes() -> None:
+    own = rule(object_filter=[], node_filter=[], bsp=None, condition=None, error="ошибка расчёта")
+    assert _explained(own, recipients=["A"])["status"] == "unavailable"
+    assert _explained(own, recipients=["A"])["reason"] == "ошибка расчёта"
+    own = rule(object_filter=[], node_filter=[], bsp=None, condition=None, unread=NO_COLUMN)
+    assert _explained(own, recipients=["A"])["reason"] == NO_COLUMN
+
+
+def test_leaf_error_matters_only_to_the_self_check() -> None:
+    tree = [node_leaf("0", None, error="нет строки ГДЕ в тексте запроса")]
+    own = rule(object_filter=[], node_filter=tree, bsp=["A"], condition=["A"])
+    explanation = _explained(own, recipients=["A"])
+    assert explanation["status"] == "ok"
+    shown = explanation["rules"][0]["node_filter"]
+    assert shown["consistent"] is None and shown["conditions"][0]["error"]
+    assert "unread" not in shown
+
+
+@pytest.mark.parametrize("object_result", [True, False])
+@pytest.mark.parametrize("other", ["good", "foreign", "wrong_tree", "extra"])
+def test_proved_mismatch_is_not_hidden_by_a_broken_rule(object_result: bool, other: str) -> None:
+    """Сломанное правило: само по себе — «недоступно», рядом с доказанным расхождением — нет."""
+    broken = rule(
+        object_filter=[obj_leaf("0", object_result)],
+        node_filter=[],
+        bsp=None,
+        condition=None,
+        error="ошибка правила",
+    )
+    tree = [node_leaf("0", ["B"])] if other == "wrong_tree" else [node_leaf("0", ["A"])]
+    good = rule(object_filter=[], node_filter=tree, bsp=["A"], condition=["A"])
+    recipients = {"foreign": ["A", "X"], "extra": []}.get(other, ["A"])
+    explanation = _explained(good, broken, recipients=recipients)
+    assert explanation["status"] == ("unavailable" if other == "good" else "mismatch")
+    # Узел B в получателях объяснить нечем, но второе правило не посчитано: это не расхождение.
+    assert _explained(good, broken, recipients=["A", "B"])["status"] == (
+        "mismatch" if other == "wrong_tree" else "unavailable"
+    )
+
+
+def test_recipients_error_and_repeated_codes_stay_unavailable() -> None:
+    own = rule(object_filter=[], node_filter=[], bsp=["A"], condition=["A"], unread=NO_COLUMN)
+    failed = _explained(own, recipients=None, error="получатели не посчитаны")
+    assert (failed["status"], failed["reason"]) == ("unavailable", "получатели не посчитаны")
+
+
+def test_tree_walk_failure_keeps_the_calculated_nodes() -> None:
+    """Обход дерева — в своей попытке: его сбой не стирает узлы, которые посчитала БСП."""
+    code = registration_code("Справочник.Контрагенты", REF, None, None, False)
+    walk = code.index('Колонки.Найти("ОтборПоСвойствамПланаОбмена")')
+    guard = code.index("Попытка", walk)
+    assert code.index("СтекОбхода = Новый Массив;", walk) > guard
+    assert 'ОшибкаПравила = "нет колонки' not in code
+    assert code.count("node_filter,node_filter_unread,nodes_by_bsp") == 3

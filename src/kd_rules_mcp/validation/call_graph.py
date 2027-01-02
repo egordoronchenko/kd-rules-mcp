@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from kd_rules_mcp.kd2.bsl_flow import dotted_text
 from kd_rules_mcp.kd2.bsl_text import bsl_code, code_matches, join_code, strip_comments
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, object_name, rule_code
 from kd_rules_mcp.kd2.queries import assignment_expression, statement_assignment, tokens
@@ -15,19 +16,33 @@ from kd_rules_mcp.validation.address import (
     side_name,
     walk_pks,
 )
+from kd_rules_mcp.validation.handler_flow import (
+    REFERENCE,
+    WHOLE,
+    CallBy,
+    HandlerFlow,
+    Mode,
+    literal_mode,
+    live_code,
+    merge_modes,
+    rule_name,
+)
 from kd_rules_mcp.validation.handlers import Handler, HandlerFile, handler_sources
 
 
 @dataclass(frozen=True, slots=True)
 class CallEdge:
-    """Ребро принадлежит исходному обработчику; `chain` — узлы DAG с объединёнными путями."""
+    """Ребро принадлежит исходному обработчику; `chain` — узлы DAG с объединёнными путями.
+
+    `mode` — дойдёт ли вызов до ПКО и запросит ли объект целиком, с учётом обработчиков самого ПКО.
+    """
 
     target: str
     address: str
     kind: str
     chain: tuple[dict[str, Any], ...] = ()
     callers: tuple[str, ...] = ()
-    whole: bool = False
+    mode: Mode = REFERENCE
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +66,9 @@ class _Occurrence:
     target: str
     incoming: str
     kind: str
-    whole: bool | None = None
+    # None — режим решают обработчики свойства, которые присвоили имя.
+    mode: Mode | None = None
+    call: CallBy = "named"
 
 
 @dataclass(slots=True)
@@ -63,11 +80,36 @@ class CallGraph:
     branches: list[Branch]
     occurrences: list[_Occurrence] = field(repr=False)
     sources: dict[str, tuple[Handler, HandlerFile]] = field(repr=False)
+    flow: HandlerFlow = field(repr=False)
+    # Режим ПКО по всем вызовам, по коду без регистра; пустой или нет в словаре — не вызывается.
+    modes: dict[str, Mode] = field(default_factory=dict, repr=False)
+    # Место, которое может вызвать любое правило: имя ПКО вычисляется или код не виден.
+    anyone: str = ""
+    # ПКО, которые при любом вызове отменяют выгрузку сами: код без регистра → где.
+    refused: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def targets(self) -> set[str]:
-        """Разрешённые цели, включая поля; неизвестный динамический код не придумывается."""
-        return {edge.target.casefold() for edge in self.edges if edge.target}
+        """Цели, до вызова которых код доходит; неизвестный динамический код не придумывается."""
+        return {edge.target.casefold() for edge in self.edges if edge.target and edge.mode.variants}
+
+    def exported_whole(self, code: str) -> bool | None:
+        """Запрашивает ли хоть один вызов объект целиком; `None` — не видно.
+
+        Ветка, где объект запрошен целиком, даёт «да»: выполнится ли её условие, не решается.
+        """
+        variants = self.modes.get(code.strip().casefold(), Mode()).variants
+        if "whole" in variants:
+            return True
+        return None if "unread" in variants else False
+
+    def unreachable_doubt(self, code: str) -> str:
+        """Почему ПКО без связей всё же может быть вызван; пусто — не может."""
+        return "" if code.strip().casefold() in self.refused else self.anyone
+
+    def mode_reason(self, code: str) -> str:
+        """Почему режим ПКО не виден."""
+        return self.modes.get(code.strip().casefold(), Mode()).reason
 
     def from_address(self, address: str, *, properties: bool = False) -> list[CallEdge]:
         """Исходящие связи адреса и вызванных алгоритмов; каждый исходный вызов один раз."""
@@ -169,9 +211,33 @@ def _targets(expression: str, nesting: int = 0) -> tuple[list[str], bool]:
     return names, True
 
 
-def _explicit_calls(code: str, masked: str) -> list[tuple[int, list[str], bool, str, str, bool]]:
+def _rule_targets(expression: str) -> tuple[list[str], bool]:
+    """`ПКОСвойств = Правила.Имя`: правило под именем; `Неопределено` цели не называет."""
+    items = tuple(tokens(expression))
+    name = rule_name(items)
+    if name:
+        return [name], False
+    return [], not (len(items) == 1 and items[0].value.casefold() in ("неопределено", "undefined"))
+
+
+@dataclass(frozen=True, slots=True)
+class _Call:
+    """Вызов ПКО или выбор правила в тексте: позиция, цели и остаток, который не прочитан."""
+
+    at: int
+    targets: list[str]
+    unknown: bool
+    incoming: str
+    expression: str
+    mode: Mode | None
+
+
+_DEAD = Mode(frozenset(), "код до этого места не доходит")
+
+
+def _explicit_calls(code: str, masked: str) -> list[_Call]:
     """Общий разбор трёх вызовов: входящие и код — БСП:321, БСП:2289, БСП:13604."""
-    found: list[tuple[int, list[str], bool, str, str, bool]] = []
+    found: list[_Call] = []
     for match in _EXPORT_CALL.finditer(masked):
         arguments = _call_arguments(code, match.end() - 1)
         if arguments is None:
@@ -181,34 +247,21 @@ def _explicit_calls(code: str, masked: str) -> list[tuple[int, list[str], bool, 
         incoming = arguments[incoming_at - 1].strip() if len(arguments) >= incoming_at else ""
         names, unknown = _targets(expression)
         # Явная выгрузка целого объекта по умолчанию, в том числе из ПКС (БСП:321–330).
-        reference = (
-            match.group(1).casefold() == "выгрузитьпоправилу"
-            and len(arguments) >= 7
-            and arguments[6].strip().casefold() == "истина"
-        )
-        found.append((match.start(), names, unknown, incoming, expression, not reference))
+        by_rule = match.group(1).casefold() == "выгрузитьпоправилу" and len(arguments) >= 7
+        mode = literal_mode(arguments[6]) if by_rule else WHOLE
+        found.append(_Call(match.start(), names, unknown, incoming, expression, mode))
     return found
-
-
-def _whole_property(node: Node, algorithms: dict[str, str]) -> bool:
-    """Явное присваивание целого объекта до выгрузки ПКС (БСП:12924, БСП:12949)."""
-    code = _expand(str(node.get("ПередВыгрузкой")), algorithms).code
-    lexical = tokens(code)
-    return any(
-        t.value.casefold() == "выгрузитьобъект"
-        and statement_assignment(lexical, i)
-        and i + 2 < len(lexical)
-        and lexical[i + 2].value.casefold() == "истина"
-        for i, t in enumerate(lexical)
-        if not t.string
-    )
 
 
 def build_call_graph(rules: ExchangeRules) -> CallGraph:
     """Читает каждое тело один раз, алгоритмы связывает как DAG без раскрытия путей."""
     index = node_index(rules)
     sources = {loc.name: (h, loc) for h, loc in handler_sources(rules)}
-    algorithms = _algorithms(rules)
+    flow = HandlerFlow(
+        _algorithms(rules),
+        _event(rules, "ПередКонвертациейОбъекта"),
+        {id(node): address for address, (node, _disabled) in index.items()},
+    )
     algorithm_files = {
         h.address: name for name, (h, _) in sources.items() if h.file_prefix == "Алгоритм"
     }
@@ -236,7 +289,7 @@ def build_call_graph(rules: ExchangeRules) -> CallGraph:
         if not disabled and target:
             edges.append(
                 CallEdge(
-                    target, rule_address(pvd), "field" if code else "branch_properties", whole=True
+                    target, rule_address(pvd), "field" if code else "branch_properties", mode=WHOLE
                 )
             )
     for address, (node, disabled) in index.items():
@@ -245,22 +298,24 @@ def build_call_graph(rules: ExchangeRules) -> CallGraph:
             and node.kind.name in ("pks", "pks_group", "pkz")
             and (target := _conversion_code(node))
         ):
-            edges.append(
-                CallEdge(target, address, "field", whole=_whole_property(node, algorithms))
-            )
-        elif not disabled and node.kind.name == "pks" and not _conversion_code(node):
-            source = node.child("Источник")
-            types = str(source.attrs.get("Тип", "")).split(",") if source is not None else []
+            mode = flow.property_mode(node, target, "rule")
+            edges.append(CallEdge(target, address, "field", mode=mode))
+        if not disabled and flow.by_type(node):
             # Без кода ПКС выбирает менеджер фактического типа значения:
             # Ссылка не ставится напрямую: БСП:12620–12625; выбор — БСП:12908,
             # БСП:12985–12991, БСП:13131–13158; последнее ПКО — БСП:5845, БСП:6947.
             targets = dict.fromkeys(
                 defaults[key].code
-                for value_type in types
+                for value_type in source_types(node)
                 if "." in value_type and (key := object_name(value_type)) in defaults
             )
             edges.extend(
-                CallEdge(target, address, "type_lookup", whole=_whole_property(node, algorithms))
+                CallEdge(
+                    target,
+                    address,
+                    "type_lookup",
+                    mode=flow.property_mode(node, target, "type"),
+                )
                 for target in targets
             )
 
@@ -270,79 +325,61 @@ def build_call_graph(rules: ExchangeRules) -> CallGraph:
     for name, (h, loc) in sources.items():
         if index.get(h.address, (rules.root, False))[1]:
             continue
-        code = strip_comments(h.text)
-        masked = bsl_code(h.text)
+        text = dotted_text(h.text)
+        code, masked = strip_comments(text), bsl_code(text)
         lexical = tokens(h.text)
-        for pos, token in enumerate(lexical):
-            if (
-                not token.string
-                and token.value.casefold() == "имяпко"
-                and statement_assignment(lexical, pos)
-            ):
-                expression = assignment_expression(h.text, lexical, pos + 1)
-                names, unknown = _targets(expression)
-                site = call_site(h, loc, token.start)
-                for target in names:
-                    occurrences.append(_Occurrence(h, loc, site, target, "", "pko_assignment"))
-                if unknown:
-                    occurrences.append(
-                        _Occurrence(
-                            h,
-                            loc,
-                            {**site, "target_expression": expression[:200]},
-                            "",
-                            "",
-                            "dynamic_call",
-                        )
-                    )
-        for start, names, unknown, incoming, expression, whole in _explicit_calls(code, masked):
-            site = call_site(h, loc, start)
-            for target in names:
-                occurrences.append(_Occurrence(h, loc, site, target, incoming, "call", whole))
-            if unknown:
+        live = live_code(h.text) if flow.runs(index[h.address][0], h.event) else ""
+
+        def add(
+            at: int,
+            call: _Call,
+            kind: str,
+            by: CallBy = "named",
+            lines: int = 0,
+            live=live,
+            h=h,
+            loc=loc,
+        ) -> None:
+            """Вызов в позиции `at`; до которого код не доходит, остаётся в перечне без режима."""
+            site = call_site(h, loc, at)
+            site["line"] += lines
+            site["handler_line"] += lines
+            mode = call.mode if live[at : at + 1].strip() else _DEAD
+            for target in call.targets:
+                occurrences.append(_Occurrence(h, loc, site, target, call.incoming, kind, mode, by))
+            if call.unknown:
+                site = {**site, "target_expression": call.expression[:200]}
                 occurrences.append(
-                    _Occurrence(
-                        h,
-                        loc,
-                        {**site, "target_expression": expression[:200]},
-                        "",
-                        incoming,
-                        "dynamic_call",
-                        whole,
-                    )
+                    _Occurrence(h, loc, site, "", call.incoming, "dynamic_call", mode, by)
                 )
+
+        for pos, token in enumerate(lexical):
+            by = None if token.string else _RULE_VARIABLES.get(token.value.casefold())
+            if by is not None and statement_assignment(lexical, pos):
+                expression = assignment_expression(h.text, lexical, pos + 1)
+                found = _rule_targets(expression) if by == "object" else _targets(expression)
+                call = _Call(pos, *found, "", expression, None)
+                add(token.start, call, "pko_assignment", "key" if by == "key" else "named")
+        for call in _explicit_calls(code, masked):
+            add(call.at, call, "call")
         for execute in _EXECUTE_STRING.finditer(code):
             if not masked[execute.start() : execute.start() + len("Выполнить")].strip():
                 continue
             # Тот же декодер, что у запросов: убирает | и удвоенные кавычки, сохраняя строки.
-            literal = tokens(execute.group(1))[0]
-            nested = literal.value
-            for start, names, unknown, incoming, expression, whole in _explicit_calls(
-                strip_comments(nested), bsl_code(nested)
-            ):
-                site = call_site(h, loc, execute.start(1))
-                extra = nested.count("\n", 0, start)
-                site["line"] += extra
-                site["handler_line"] += extra
-                for target in names:
-                    occurrences.append(
-                        _Occurrence(h, loc, site, target, incoming, "execute_string", whole)
-                    )
-                if unknown:
-                    occurrences.append(
-                        _Occurrence(
-                            h,
-                            loc,
-                            {**site, "target_expression": expression[:200]},
-                            "",
-                            incoming,
-                            "dynamic_call",
-                            whole,
-                        )
-                    )
+            nested = tokens(execute.group(1))[0].value
+            inner = live_code(nested)
+            for call in _explicit_calls(strip_comments(nested), bsl_code(nested)):
+                if not inner[call.at : call.at + 1].strip():
+                    call = replace(call, mode=_DEAD)
+                lines = nested.count("\n", 0, call.at)
+                add(execute.start(1), call, "execute_string", lines=lines)
         for match in _ALGORITHM.finditer(masked):
             target_file = by_name.get(match.group(1).casefold())
-            if target_file and target_file != name:
+            if (
+                target_file
+                and target_file != name
+                and live[match.start() : match.start() + 1].strip()
+            ):
                 references.append((name, target_file, call_site(h, loc, match.start())))
 
     incoming_refs: dict[str, list[tuple[str, str, dict[str, Any]]]] = defaultdict(list)
@@ -402,20 +439,146 @@ def build_call_graph(rules: ExchangeRules) -> CallGraph:
         callers = tuple(
             dict.fromkeys(sources[file][0].address for file in sources if file in ancestors)
         )
-        node = index.get(origin.handler.address, (rules.root, False))[0]
-        property_call = node.kind.name in ("pks", "pks_group")
-        whole = any(
-            occurrence.whole
-            if occurrence.whole is not None
-            else not property_call or _whole_property(node, algorithms)
-            for occurrence in group
-        )
+        nodes = [
+            index[sources[file][0].address][0]
+            for file in sources
+            if file in ancestors
+            and sources[file][0].file_prefix != "Алгоритм"
+            and sources[file][0].address in index
+        ]
+        mode = merge_modes(_occurrence_mode(flow, nodes, occurrence) for occurrence in group)
         edges.append(
             CallEdge(
-                origin.target, origin.handler.address, origin.kind, tuple(chain), callers, whole
+                origin.target, origin.handler.address, origin.kind, tuple(chain), callers, mode
             )
         )
-    return CallGraph(edges, index, branches, occurrences, sources)
+    by_code: dict[str, Node] = {}
+    for pko in rules.pko():
+        by_code.setdefault(rule_code(pko.code).strip().casefold(), pko)
+    edges = [
+        replace(edge, mode=flow.through(pko, edge.mode))
+        if (pko := by_code.get(edge.target.strip().casefold())) is not None
+        else replace(edge, mode=edge.mode.settled())
+        for edge in edges
+    ]
+    graph = CallGraph(edges, index, branches, occurrences, sources, flow)
+    possible = _possible_calls(graph)
+    graph.anyone = possible[0].reason if possible else ""
+    graph.modes = _pko_modes(graph, by_code, possible)
+    graph.refused = _refused(flow, by_code)
+    return graph
+
+
+def _occurrence_mode(flow: HandlerFlow, nodes: list[Node], occurrence: _Occurrence) -> Mode:
+    """Режим вызова по всем обработчикам, откуда код исполняется.
+
+    У явного вызова режим свой, у имени, которое задал обработчик, — режим свойства.
+
+    Вне свойства имя ПКО задаёт ветка ПВД, а она выгружает объект целиком (БСП381:12847–12890).
+    """
+    if not nodes:
+        return Mode(frozenset(), "алгоритм не вызывается")
+    if occurrence.mode is not None:
+        return occurrence.mode
+    return merge_modes(
+        flow.property_mode(node, occurrence.target, occurrence.call)
+        if node.kind.name in ("pks", "pks_group")
+        else WHOLE
+        for node in {id(node): node for node in nodes}.values()
+    )
+
+
+def _call_place(edge: CallEdge) -> str:
+    """Обработчик и строка вызова; у связи без обработчика — адрес правила."""
+    site = next((item for item in edge.chain if item["role"] == "call"), None)
+    if site is None:
+        return edge.address
+    return f"{site['address']}, {site['handler']}, строка {site['handler_line']}"
+
+
+def _possible_calls(graph: CallGraph) -> list[Mode]:
+    """Вызовы, цель которых не видна: имя ПКО вычисляется, код собирается, тип не записан."""
+    found = [
+        replace(edge.mode, reason=f"{_call_place(edge)}: имя ПКО в вызове вычисляется")
+        for edge in graph.edges
+        if not edge.target and edge.mode.variants
+    ]
+    if opaque := _opaque_code(graph):
+        found.append(Mode(frozenset({"whole"}), opaque))
+    replaced: list[Mode] = []
+    untyped: list[Mode] = []
+    for address, (node, disabled) in graph.index.items():
+        if disabled or node.kind.name != "pks":
+            continue
+        if (mode := graph.flow.by_any_type(node, True)).variants:
+            reason = f"значение свойства задаёт обработчик ({mode.reason or address})"
+            replaced.append(replace(mode, reason=reason))
+        elif not source_types(node) and (mode := graph.flow.by_any_type(node, False)).variants:
+            # ПКО выбирает тип фактического значения (БСП:12485–12497).
+            reason = f"у свойства нет ни кода правила, ни типа ({address})"
+            untyped.append(replace(mode, reason=reason))
+    # Одинаковые варианты дают один ответ, а таких свойств в правилах сотни.
+    unique: dict[frozenset[str], Mode] = {}
+    for mode in (*found, *replaced, *untyped):
+        unique.setdefault(mode.variants, mode)
+    return list(unique.values())
+
+
+def source_types(node: Node) -> list[str]:
+    """Типы источника, записанные у свойства."""
+    source = node.child("Источник")
+    raw = str(source.attrs.get("Тип", "")) if source is not None else ""
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _pko_modes(graph: CallGraph, by_code: dict[str, Node], anyone: list[Mode]) -> dict[str, Mode]:
+    """Режим каждого ПКО: все его вызовы и `anyone` — вызовы, цель которых не видна.
+
+    Такой вызов целью этот ПКО не доказывает, поэтому «целиком» из него — «не видно».
+    """
+    found: dict[str, list[Mode]] = defaultdict(list)
+    for edge in graph.edges:
+        if edge.target:
+            found[edge.target.strip().casefold()].append(edge.mode)
+    modes: dict[str, Mode] = {}
+    # «Любой» вызов достаётся и ПКО, которого никто не называет.
+    for code in dict.fromkeys([*found, *by_code]):
+        mode = merge_modes(found[code])
+        pko = by_code.get(code)
+        # Сомнение уже есть — второе места не уточнит.
+        if mode.variants & {"whole", "unread"} or pko is None:
+            modes[code] = mode
+            continue
+        for possible in anyone:
+            through = graph.flow.through(pko, Mode(possible=possible))
+            if "unread" in through.variants:
+                mode = merge_modes([mode, through])
+                break
+        modes[code] = mode
+    return modes
+
+
+def _refused(flow: HandlerFlow, by_code: dict[str, Node]) -> dict[str, str]:
+    """ПКО, чьи обработчики до выгрузки объекта ставят `Отказ = Истина` на всех путях."""
+    found: dict[str, str] = {}
+    for code, pko in by_code.items():
+        modes = [flow.through(pko, mode) for mode in (WHOLE, REFERENCE)]
+        if not any(mode.variants for mode in modes):
+            found[code] = modes[0].reason
+    return found
+
+
+def _opaque_code(graph: CallGraph) -> str:
+    """Включённый обработчик выгрузки, который исполняет код, которого не видно."""
+    for handler, _location in graph.sources.values():
+        if handler.event in _LOAD_EVENTS or graph.index.get(handler.address, (None, False))[1]:
+            continue
+        code = _ALGORITHM_EXECUTE.sub(
+            "", _EXECUTE_STRING.sub("", strip_comments(live_code(handler.text)))
+        )
+        if _EXECUTE_OPAQUE.search(bsl_code(code)):
+            return f"{handler.address}, {handler.event}: исполняется код, которого не видно"
+    return ""
 
 
 def call_graph(rules: ExchangeRules) -> list[CallEdge]:
@@ -446,7 +609,7 @@ class _PksReference:
     """Ссылающееся свойство и режим из общего графа."""
 
     address: str
-    exports_whole: bool
+    mode: Mode
 
 
 def _pks_references(
@@ -455,15 +618,11 @@ def _pks_references(
     graph = graph or build_call_graph(rules)
     found: dict[str, list[_PksReference]] = {}
     for edge in graph.edges:
-        if edge.target and "/ ПКС " in edge.address:
-            reference = _PksReference(edge.address, edge.whole)
+        if edge.target and edge.mode.variants and "/ ПКС " in edge.address:
+            reference = _PksReference(edge.address, edge.mode)
             if reference not in found.setdefault(edge.target, []):
                 found[edge.target].append(reference)
     return found
-
-
-def _referenced_pko_codes(rules: ExchangeRules, graph: CallGraph | None = None) -> set[str]:
-    return {edge.target for edge in (graph or build_call_graph(rules)).edges if edge.target}
 
 
 def _export_calls(
@@ -474,6 +633,8 @@ def _export_calls(
     result: list[tuple[str, str, str]] = []
     for occurrence in graph.occurrences:
         if not occurrence.target or occurrence.kind == "pko_assignment":
+            continue
+        if occurrence.mode == _DEAD:
             continue
         # Алгоритм вне всех вызывающих обработчиков не является входящим вызовом объекта.
         callers = [
@@ -551,6 +712,19 @@ def _target_names(expression: str, nesting: int = 0) -> list[str]:
     if depth or arguments is None or len(arguments) != 3:
         return []
     return [*_target_names(arguments[1], nesting + 1), *_target_names(arguments[2], nesting + 1)]
+
+
+# Переменные свойства, которые выбирают ПКО: имя, имя для вида субконто и само правило.
+_RULE_VARIABLES = {"имяпко": "name", "имяпковидсубконто": "key", "пкосвойств": "object"}
+
+
+# Загрузка ничего не выгружает: её код режим ПКО не меняет.
+_LOAD_EVENTS = frozenset(
+    {"ПередЗагрузкой", "ПриЗагрузке", "ПослеЗагрузки", "ПоследовательностьПолейПоиска"}
+    | {"ПередЗагрузкойДанных", "ПослеЗагрузкиДанных", "ПередЗагрузкойОбъекта"}
+    | {"ПослеЗагрузкиОбъекта", "ПослеЗагрузкиПараметра", "ПослеЗагрузкиПараметров"}
+    | {"ПередУдалениемОбъекта", "ПриПолученииИнформацииОбУдалении"}
+)
 
 
 _ALGORITHM = re.compile(
@@ -636,7 +810,7 @@ def _unescape_string(literal: str) -> str:
 
 
 def _expand(text: str, algorithms: dict[str, str], seen: set[str] | None = None) -> _Text:
-    """Текст с телами вызванных алгоритмов и кодом из `Выполнить("…")`.
+    """Текст с телами вызванных алгоритмов и кодом из `Выполнить("…")`, без мёртвых операторов.
 
     Непрозрачен `Выполнить` не со строкой и алгоритм, которого в правилах нет.
     """
@@ -644,6 +818,7 @@ def _expand(text: str, algorithms: dict[str, str], seen: set[str] | None = None)
         seen = set()
     if not text.strip():
         return _Text("", False)
+    text = dotted_text(live_code(text))
     code = bsl_code(text)
     opaque = _EXECUTE_OPAQUE.search(code) is not None
     parts = [text]
@@ -703,6 +878,3 @@ PKO_HANDLERS = (
     "ПриЗагрузке",
     "ПослеЗагрузки",
 )
-
-
-_EXPORT_OBJECT_TRUE = re.compile(r"ВыгрузитьОбъект\s*=\s*Истина", re.IGNORECASE)

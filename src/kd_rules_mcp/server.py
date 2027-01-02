@@ -22,7 +22,7 @@ import os
 import time
 from collections.abc import Callable
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio
 import uvicorn
@@ -30,7 +30,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import Tool as MCPTool
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, StrictBool
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -78,6 +78,7 @@ from kd_rules_mcp.errors import (
     RuleNotFoundError,
     RulesFormatError,
     RulesSaveErrorsError,
+    SampleFormatError,
     ScenarioFormatError,
     StructureFormatError,
     StructureNotFoundError,
@@ -136,6 +137,7 @@ ERROR_CODES: tuple[tuple[type[Exception], str], ...] = (
     (RulesFormatError, "rules_format"),
     (MessageFormatError, "message_format"),
     (ScenarioFormatError, "scenario_format"),
+    (SampleFormatError, "sample_format"),
     (StructureFormatError, "structure_format"),
     (ProjectConfigError, "project_config"),
     (ReferenceUnavailableError, "reference_unavailable"),
@@ -241,10 +243,14 @@ TOOL_EFFECTS: dict[str, tuple[str, str]] = {
     "live_base_check": ("workspace", _LIVE_LOG),
     "live_status": ("workspace", _LIVE_LOG),
     "live_format_support": ("workspace", _LIVE_LOG),
+    "live_data_read": ("workspace", "sample with base data in workspace/.live"),
     "live_data_compare": (
         "workspace",
         "protocol and full report with base data in workspace/.live",
     ),
+    "data_compare": ("workspace", "full report with the passed data in workspace/.live"),
+    "live_exchange_log": ("workspace", "protocol and full records in workspace/.live"),
+    "live_data_profile": ("workspace", "protocol and full report in workspace/.live"),
     "live_rules_dump": (
         "workspace",
         "rules files in workspace/.live; open=true also opens projects",
@@ -424,6 +430,7 @@ def error_payload(error: Exception, service: Kd2Service | None = None) -> dict[s
             RulesSaveErrorsError,
             CountMismatchError,
             PreviewRequiredError,
+            SampleFormatError,
             ScenarioFormatError,
         ),
     ):
@@ -578,6 +585,20 @@ def create_server(service: Kd2Service) -> MCPServer:
         )
 
     @server.tool()
+    async def live_data_read(
+        base: Annotated[str, Field(description="Sandbox project.base")],
+        query: Annotated[str, Field(description="1C query")],
+        params: Annotated[
+            dict[str, Any] | None, Field(description="Scalar, {type, value} or list")
+        ] = None,
+        max_rows: Annotated[int, Field(description="Up to 20000")] = 5000,
+        limit: Annotated[int, Field(description="Rows shown 1..200")] = 20,
+    ) -> dict[str, Any]:
+        """Run a query in one sandbox (read only): first rows, and all of them in sample_path, a
+        file data_compare takes as is. complete=false: ПЕРВЫЕ or over max_rows."""
+        return await call(service.live_data_read, base, query, params, max_rows, limit)
+
+    @server.tool()
     async def live_data_compare(
         source: Annotated[str, Field(description="Source sandbox project.base")],
         target: Annotated[str, Field(description="Target sandbox project.base")],
@@ -619,6 +640,103 @@ def create_server(service: Kd2Service) -> MCPServer:
             limit,
             table,
             row_key,
+        )
+
+    @server.tool()
+    async def live_exchange_log(
+        base: Annotated[str, Field(description="Sandbox project.base")],
+        plan: Annotated[str, Field(description="Exchange plan")],
+        node: Annotated[str | None, Field(description="Node code")] = None,
+        since: Annotated[str | None, Field(description="Journal default: 7 days")] = None,
+        until: Annotated[str | None, Field(description="ISO date or time")] = None,
+        object: Annotated[str | None, Field(description="Справочник.X")] = None,
+        ref: Annotated[str | None, Field(description="Object UUID")] = None,
+        limit: Annotated[int, Field(description="Per section 1..200")] = 20,
+    ) -> dict[str, Any]:
+        """What a sandbox recorded about an exchange: last state per action, problem register,
+        event journal. Each source is read, empty or not_read and says what it does not prove;
+        records lacking the node or object are in unassigned."""
+        return await call(
+            service.live_exchange_log, base, plan, node, since, until, object, ref, limit
+        )
+
+    @server.tool()
+    async def live_data_profile(
+        source: Annotated[str, Field(description="Source sandbox project.base")],
+        scope: Annotated[Literal["rules", "keys"], Field(description="See below")],
+        target: Annotated[str | None, Field(description="keys: target sandbox")] = None,
+        rules_id: Annotated[str | None, Field(description="Open rules")] = None,
+        plan: Annotated[str | None, Field(description="rules: exchange plan")] = None,
+        count: Annotated[StrictBool, Field(description="rules: exact counts")] = False,
+        pko: Annotated[str | None, Field(description="keys: ПКО code")] = None,
+        objects: Annotated[list[str] | None, Field(description="keys: pair instead of pko")] = None,
+        keys: Annotated[
+            list[list[str]] | None, Field(description="Two or more sets of source fields")
+        ] = None,
+        names: Annotated[
+            dict[str, str] | None, Field(description="Source field: target field")
+        ] = None,
+        source_where: Annotated[str | None, Field(description="Condition on Т")] = None,
+        max_rows: Annotated[int, Field(description="Per side, up to 20000")] = 5000,
+        limit: Annotated[int, Field(description="Rows shown per section 1..200")] = 20,
+    ) -> dict[str, Any]:
+        """Sandbox data behind rules. rules: filled objects without an enabled ПВД, rules with an
+        empty source. keys: search key variants on the same records, compared as the exchange
+        search does: repeats, empty parts, pairs. Only verdict=distinct means no repeats or
+        gaps."""
+        return await call(
+            service.live_data_profile,
+            source,
+            scope,
+            target,
+            rules_id,
+            plan,
+            count,
+            pko,
+            objects,
+            keys,
+            names,
+            source_where,
+            max_rows,
+            limit,
+        )
+
+    @server.tool()
+    async def data_compare(
+        source: Annotated[Any, Field(description="Records or .json/.csv path")],
+        target: Annotated[Any, Field(description="Same")],
+        key: Annotated[list[str], Field(description="Key columns")],
+        fields: Annotated[list[str] | None, Field(description="Default: all other")] = None,
+        row_key: Annotated[
+            list[str] | None, Field(description="Columns naming a row; []: whole rows")
+        ] = None,
+        types: Annotated[
+            dict[str, str] | None,
+            Field(description="Column: string, number, date, boolean, uuid"),
+        ] = None,
+        columns: Annotated[
+            dict[str, str] | None, Field(description="Source name: target name")
+        ] = None,
+        source_complete: Annotated[StrictBool, Field(description="All records are passed")] = False,
+        target_complete: Annotated[StrictBool, Field(description="Same")] = False,
+        limit: Annotated[int, Field(description="Rows shown per section 1..200")] = 20,
+    ) -> dict[str, Any]:
+        """Compare two ready extracts by key without any base: up to 200 records per side in the
+        call, more in files. Without source_complete/target_complete the answer covers only the
+        passed records: passed_match, not match; a missing record is not proven missing. CSV
+        values have no type until types names it."""
+        return await call(
+            service.data_compare,
+            source,
+            target,
+            key,
+            fields,
+            row_key,
+            types,
+            columns,
+            source_complete,
+            target_complete,
+            limit,
         )
 
     @server.tool()
@@ -831,11 +949,20 @@ def create_server(service: Kd2Service) -> MCPServer:
             bool,
             Field(description="Refresh manually edited XML"),
         ] = False,
+        extension_paths: Annotated[
+            list[str] | None,
+            Field(description="Extra extension dumps or kits over the project list; own ID"),
+        ] = None,
     ) -> dict[str, Any]:
         """Load configured project metadata and extensions. Reuse unchanged caches; use force
         after manual XML edits."""
         return await call(
-            service.structure_load_project, project, configuration, structure_id, force
+            service.structure_load_project,
+            project,
+            configuration,
+            structure_id,
+            force,
+            extension_paths or [],
         )
 
     @server.tool()
@@ -846,7 +973,7 @@ def create_server(service: Kd2Service) -> MCPServer:
 
     @server.tool()
     async def structure_load_xml(
-        structure_id: Annotated[str, Field(description="New ID: A-Z, a-z, 0-9, _.-")],
+        structure_id: Annotated[str, Field(description="New ID: letters, digits, _.+-")],
         configuration_path: Annotated[
             str, Field(description="XML dump root with Configuration.xml")
         ],
@@ -871,7 +998,7 @@ def create_server(service: Kd2Service) -> MCPServer:
 
     @server.tool()
     async def structure_load_md83exp(
-        structure_id: Annotated[str, Field(description="New ID: A-Z, a-z, 0-9, _.-")],
+        structure_id: Annotated[str, Field(description="New ID: letters, digits, _.+-")],
         path: Annotated[str, Field(description="MD83Exp XML file")],
         force: Annotated[
             bool,
@@ -1135,6 +1262,9 @@ def create_server(service: Kd2Service) -> MCPServer:
             str | None,
             Field(description="With overwrite: SHA-256 of the changed version to replace"),
         ] = None,
+        exchange_plan: Annotated[
+            str | None, Field(description="Exchange plan; default: last rules_validate")
+        ] = None,
     ) -> dict[str, Any]:
         """Validate like rules_validate, then save XML to workspace/rules_dir. Errors refuse
         the save (code rules_save_errors) unless acknowledge_errors. A file changed by someone
@@ -1149,6 +1279,7 @@ def create_server(service: Kd2Service) -> MCPServer:
             target_structure,
             exchange_project_id,
             expected_sha256,
+            exchange_plan,
         )
 
     @server.tool()
@@ -1385,6 +1516,10 @@ def create_server(service: Kd2Service) -> MCPServer:
             str | None,
             Field(description=("Paired kit project: exchange or registration rules")),
         ] = None,
+        exchange_plan: Annotated[
+            str | None,
+            Field(description="Exchange plan; default: registration rules, folder, only plan"),
+        ] = None,
     ) -> dict[str, Any]:
         """Validate rules against structures; inspect skipped checks. Registration uses
         source_structure for the plan and exchange_project_id for ПВД coverage; exchange
@@ -1399,6 +1534,7 @@ def create_server(service: Kd2Service) -> MCPServer:
             offset,
             limit,
             exchange_project_id,
+            exchange_plan,
         )
 
     @server.tool()
@@ -2536,11 +2672,21 @@ def create_server(service: Kd2Service) -> MCPServer:
         """Signed URL to upload one file into workspace/inbox."""
         return await call(service.upload_link, name, overwrite, ttl_seconds, mcp_base_url(ctx))
 
+    _hide_arguments(server, "data_compare")
     disable_tools(server, service.settings.disabled_tools, read_only=service.settings.read_only)
     # Новый инструмент без метки эффекта не выходит наружу (agent-ux, Р1).
     for tool in server._tool_manager.list_tools():
         effect_tag(tool.name)
     return server
+
+
+def _hide_arguments(server: MCPServer, name: str) -> None:
+    """Отказ проверки схемы — без самих аргументов: у этого инструмента в них данные человека."""
+    for tool in server._tool_manager.list_tools():
+        if tool.name == name:
+            model = tool.fn_metadata.arg_model
+            model.model_config["hide_input_in_errors"] = True
+            model.model_rebuild(force=True)
 
 
 def disable_tools(server: MCPServer, patterns: tuple[str, ...], *, read_only: bool = False) -> None:

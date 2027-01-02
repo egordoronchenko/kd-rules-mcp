@@ -14,6 +14,8 @@ from typing import Any
 
 from lxml import etree as ET
 
+from kd_rules_mcp.dump_names import dump_name
+
 from .coverage import build_coverage
 from .errors import EdFormatError, EdReadError, EdResourceLimitError
 from .forms import (
@@ -554,7 +556,7 @@ def read_dump(root: Path) -> DumpInfo:
             kind = _local(node)
             if kind not in ("CommonModule", "ExchangePlan"):
                 continue
-            object_name = (node.text or "").strip()
+            object_name = dump_name((node.text or "").strip())
             if not object_name:
                 continue
             folder = "CommonModules" if kind == "CommonModule" else "ExchangePlans"

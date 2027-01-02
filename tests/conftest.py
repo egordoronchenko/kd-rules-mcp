@@ -15,10 +15,13 @@
 Так на машине с настроенными проектами корпус подключается без переменных.
 """
 
+import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 from kd_rules_mcp.projects import load_catalog, load_local, resolve
 
@@ -72,3 +75,66 @@ def _project_dumps() -> list[Path]:
             if path not in dumps:
                 dumps.append(path)
     return dumps
+
+
+@pytest.fixture
+def connected_folders(tmp_path: Path) -> dict[str, Path]:
+    """Папки, которые подключает `connected_inputs`; закрытые тесты добавляют папки проектов."""
+    return {"test-tmp": tmp_path, "test-data": ROOT / "tests" / "data"}
+
+
+@pytest.fixture
+def connected_inputs(connected_folders: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Временная папка теста и `tests/data` — подключённые папки проектов, как у пользователя.
+
+    Сервер читает файлы только в подключённых папках (`test_read_paths.py`), а входы этих тестов
+    лежат рядом с рабочей папкой. Правило чтения не меняется: добавляются две папки в настройки.
+    """
+    from kd_rules_mcp.service.base import ServiceBase
+
+    original = ServiceBase.__init__
+
+    def connected(self: ServiceBase, settings: Any) -> None:
+        settings.project_dirs = {**connected_folders, **settings.project_dirs}
+        original(self, settings)
+
+    monkeypatch.setattr(ServiceBase, "__init__", connected)
+
+
+@pytest.fixture
+def live_service(tmp_path: Path):
+    """Сервис с двумя проектами: у каждого песочница `dev` и боевая база `prod`."""
+    # Импорт здесь: до `pytest_configure` модули сервиса загружать нельзя (`session_inputs`).
+    from kd_rules_mcp.service import Kd2Service, Settings
+
+    projects, folders = {}, {}
+    for name in ("bp", "do"):
+        folder = folders[name] = tmp_path / name
+        folder.mkdir()
+        (folder / ".dev.env").write_text("IB_USER=agent\nIB_PASSWORD=test-only\n", encoding="utf-8")
+        (folder / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"data": {"url": f"http://unused/{name}"}}}), encoding="utf-8"
+        )
+        base = {
+            "role": "песочница",
+            "configuration": "full",
+            "connection": f'Srvr="server";Ref="{name}";',
+            "data_mcp": "data",
+            "dev_env": ".dev.env",
+        }
+        projects[name] = {
+            "name": name,
+            "mcp_config": ".mcp.json",
+            "configurations": {"full": {"dump": "main"}},
+            "bases": {"dev": base, "prod": {**base, "role": "боевая"}},
+        }
+    path = tmp_path / "projects.yaml"
+    path.write_text(yaml.safe_dump({"projects": projects}, allow_unicode=True), encoding="utf-8")
+    return Kd2Service(
+        Settings(
+            projects_file=path,
+            project_dirs=folders,
+            cache_dir=tmp_path / "cache",
+            workspace=tmp_path / "workspace",
+        )
+    )

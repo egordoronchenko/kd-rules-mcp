@@ -14,6 +14,10 @@ from kd_rules_mcp.validation.handlers import (
     HANDLER_TEMPLATE_LINES,
 )
 
+DATA = Path(__file__).parent / "data"
+
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 RULES = """<ПравилаОбмена><ВерсияФормата>2.01</ВерсияФормата>
 <ПравилаКонвертацииОбъектов>
  <Правило><Код>Спр</Код><Источник>СправочникСсылка.А</Источник>
@@ -142,3 +146,48 @@ def test_read_returns_params(service: Kd2Service, tmp_path: Path) -> None:
     reg_id = service.rules_open(str(registration))["project_id"]
     hit = service.handlers_search(reg_id, "Маркер")["items"][0]
     assert service.handlers_read(reg_id, hit["address"], hit["handler"])["params"] == []
+
+
+def test_both_names_of_conversion_events_give_one_answer(service: Kd2Service) -> None:
+    for handler in (None, "ПослеЗагрузкиОбъекта", "послезагрузкиобъекта"):
+        answer = service.handlers_context("conversion", handler)
+        assert answer == service.handlers_context("exchange_rules", handler)
+        assert {item["kind"] for item in answer.get("items", [answer])} == {"conversion"}
+    assert "exchange_rules" not in str(service.handlers_context())
+    with pytest.raises(Kd2Error) as error:
+        service.handlers_context("неведомое")
+    assert "conversion" in str(error.value) and "exchange_rules" not in str(error.value)
+
+
+def test_kinds_named_by_rule_tools_are_understood(tmp_path: Path) -> None:
+    """Вид из ответа `rules_list` или `rules_get` годится для `rules_get` и `handlers_context`."""
+    service = Kd2Service(Settings(cache_dir=tmp_path / "cache", workspace=tmp_path / "ws"))
+    project = service.rules_open(str(DATA / "exchange_rules.xml"))["project_id"]
+    seen = {}
+    for section, kind in (
+        ("pko", "pko"),
+        ("pks", "pks"),
+        ("pvd", "pvd"),
+        ("algorithms", "algorithm"),
+        ("parameters", "parameter"),
+        ("conversion", "conversion"),
+        ("exchange_rules", "exchange_rules"),
+    ):
+        row = service.rules_list(project, section, None, 0, 200)["items"][0]
+        key, owner = row.get("code", ""), ""
+        if kind == "pks":
+            key, owner = row["target"], row["code"]
+        view = service.rules_get(project, kind, key, owner, 100)
+        seen[view["kind"]] = (key, owner)
+    assert seen.keys() == {"pko", "pks", "pvd", "algorithm", "parameter", "conversion"}
+    for kind, (key, owner) in seen.items():
+        assert service.rules_get(project, kind, key, owner, 100)["kind"] == kind
+        try:
+            assert {item["kind"] for item in service.handlers_context(kind)["items"]} == {kind}
+        except Kd2Error as error:
+            assert kind in ("algorithm", "query") and "допустимые: conversion" in str(error)
+    assert service.rules_get(project, "exchange_rules", "", "", 100) == service.rules_get(
+        project, "conversion", "", "", 100
+    )
+    with pytest.raises(Kd2Error, match=r"допустимые: .*conversion"):
+        service.rules_get(project, "неведомое", "А", "", 100)

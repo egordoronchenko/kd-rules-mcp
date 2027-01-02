@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules, rule_code
+from kd_rules_mcp.structures.lengths import LIMIT_COLUMNS, UNLIMITED, Limits, shorter
 from kd_rules_mcp.validation.address import (
     pks_address,
     pks_segments,
@@ -28,12 +29,18 @@ from kd_rules_mcp.validation.call_graph import PKO_HANDLERS as PKO_HANDLERS
 from kd_rules_mcp.validation.call_graph import PKS_HANDLERS as PKS_HANDLERS
 from kd_rules_mcp.validation.call_graph import (
     CallGraph,
+    _algorithms,
     _conversion_code,
     _disabled,
+    _event,
     _pks_references,
     build_call_graph,
 )
+from kd_rules_mcp.validation.handler_flow import REFUSED, WHOLE, HandlerFlow, Mode
+from kd_rules_mcp.validation.handlers import handler_events
+from kd_rules_mcp.validation.pks_export import export_kind
 from kd_rules_mcp.validation.report import Issue, ValidationReport
+from kd_rules_mcp.validation.search import is_search, searches_by_fields
 
 SOURCE = "Источник"
 TARGET = "Приемник"
@@ -82,6 +89,7 @@ class Property:
 
     kind: str
     types: tuple[str, ...]
+    limits: Limits = UNLIMITED
 
 
 @dataclass(slots=True)
@@ -120,14 +128,16 @@ class Structure:
         """Свойства объекта по пути (`ТЧ.Реквизит`) и виду родителя (`""` у свойств объекта)."""
         if obj.properties is None:
             rows = self.connection.execute(
-                "SELECT p.path, p.kind, ts.types, COALESCE(parent.kind, '') FROM properties AS p"
+                f"SELECT p.path, p.kind, ts.types, COALESCE(parent.kind, ''), {LIMIT_COLUMNS}"
+                " FROM properties AS p"
                 " LEFT JOIN properties AS parent ON parent.id = p.parent_id"
                 " LEFT JOIN type_sets AS ts ON ts.id = p.type_set_id WHERE p.object_id = ?",
                 (obj.id,),
             )
             index: dict[tuple[str, str], list[Property]] = {}
-            for path, kind, types, parent_kind in rows:
-                prop = Property(kind, tuple(types.split("\n")) if types else ())
+            for path, kind, types, parent_kind, *limits in rows:
+                found = tuple(types.split("\n")) if types else ()
+                prop = Property(kind, found, Limits(*limits))
                 index.setdefault((path, parent_kind), []).append(prop)
             obj.properties = index
         return obj.properties
@@ -164,6 +174,18 @@ class _Context:
     graph: CallGraph | None = None
     # Правила регистрации того же плана: режим выгрузки «при необходимости» (БСП:3393-3437).
     registration: RegistrationRules | None = None
+    _flow: HandlerFlow | None = None
+
+    @property
+    def flow(self) -> HandlerFlow:
+        """Проход обработчиков: общий с графом вызовов, при правке одного правила — свой."""
+        if self.graph is not None:
+            return self.graph.flow
+        if self._flow is None:
+            self._flow = HandlerFlow(
+                _algorithms(self.rules), _event(self.rules, "ПередКонвертациейОбъекта")
+            )
+        return self._flow
 
 
 def check_structures(
@@ -353,7 +375,7 @@ def _check_pko(context: _Context, pko: Node) -> None:
     properties = pko.child("Свойства")
     if properties is not None:
         empty = {SOURCE: "", TARGET: ""}
-        _check_pks_list(context, pko, properties, objects, empty, empty, "")
+        _check_pks_list(context, pko, properties, objects, empty, empty, "", [])
     values = pko.child("Значения")
     if values is not None:
         _check_pkz(context, pko, values, objects)
@@ -370,6 +392,7 @@ def _check_pks_list(
     prefixes: dict[str, str],
     parent_kinds: dict[str, str],
     address_prefix: str,
+    ancestors: list[Node],
 ) -> None:
     """ПКС контейнера: пути свойств на каждой стороне собираются из имён групп (ТЧ, наборов)."""
     for segment, item in zip(pks_segments(container), container.items, strict=True):
@@ -379,11 +402,21 @@ def _check_pks_list(
         found = _check_pks_sides(context, pko, item, objects, prefixes, parent_kinds, path)
         if not item.is_group:
             _check_pks_types(context, pko, item, found, path)
+            _check_length(context, pko, item, found, path, ancestors)
             continue
         sub_objects, sub_prefixes, sub_kinds = child_scope(
             context.sides, item, objects, prefixes, parent_kinds, found
         )
-        _check_pks_list(context, pko, item, sub_objects, sub_prefixes, sub_kinds, f"{path}/")
+        _check_pks_list(
+            context,
+            pko,
+            item,
+            sub_objects,
+            sub_prefixes,
+            sub_kinds,
+            f"{path}/",
+            [*ancestors, item],
+        )
 
 
 def _resolve_side(
@@ -537,6 +570,83 @@ def _check_one_pks(
     found = _check_pks_sides(context, pko, node, objects, prefixes, parent_kinds, path)
     if not node.is_group:
         _check_pks_types(context, pko, node, found, path)
+        _check_length(context, pko, node, found, path, ancestors)
+
+
+def _check_length(
+    context: _Context,
+    pko: Node,
+    pks: Node,
+    found: dict[str, Property | None],
+    path: str,
+    ancestors: list[Node],
+) -> None:
+    """Приёмник короче источника: факт — по структурам, последствие — условное.
+
+    Молчит, когда из источника заведомо не передают или передачу решает само правило: таблица 8.1
+    протокола 1.24. Чужие обработчики не разбираются, а называются (`_unchecked`).
+    Обрезание проверено в песочнице: строка теряет конец, число за пределом заменяется
+    наибольшим допустимым, и равенства с исходным значением больше нет.
+    """
+    source, target = found[SOURCE], found[TARGET]
+    if source is None or target is None or _conversion_code(pks):
+        return
+    lengths = shorter(source.types, source.limits, target.types, target.limits)
+    key = not ancestors and is_search(pks)
+    if (
+        not lengths
+        or export_kind(pks) != "field"
+        or pks.get("ПолучитьИзВходящихДанных") is True
+        or any(group.get("ПолучитьИзВходящихДанных") is True for group in ancestors)
+        or not (context.flow.through(pko, WHOLE).variants - (set() if key else {"reference"}))
+        or not context.flow.arrives(pks)
+    ):
+        return
+    unchecked = _unchecked(context.rules, pko, pks, ancestors)
+    address = pks_address(pko.code, path)
+    if key and searches_by_fields(pko):
+        context.report.warning(
+            "search.target_shorter",
+            address,
+            f"Поле поиска у приёмника короче: {lengths}. Если значение, которое не помещается,"
+            " дойдёт без изменения, оно запишется изменённым, и при следующем обмене поиск по этому"
+            " полю объект не найдёт — возможен дубль. Ищите по другому ключу, увеличьте длину или"
+            f" сокращайте значение обработчиком этого свойства{unchecked}",
+        )
+        return
+    context.report.info(
+        "structure.target_shorter",
+        address,
+        f"Приёмник короче источника: {lengths}. Если значение, которое не помещается, дойдёт"
+        f" без изменения, оно запишется изменённым{unchecked}",
+    )
+
+
+def _unchecked(rules: ExchangeRules, pko: Node, pks: Node, ancestors: list[Node]) -> str:
+    """Где стоят обработчики, которые могли бы изменить значение: их влияние не проверяется."""
+    way = [(rules.root, "конвертация"), (pko, "ПКО")]
+    way += [
+        (group, f"группа «{side_name(group, TARGET) or side_name(group, SOURCE)}»")
+        for group in ancestors
+    ]
+    way.append((pks, "это ПКС"))
+    places = [
+        f"{title} ({', '.join(found)})" for node, title in way if (found := handler_events(node))
+    ]
+    others = _with_handlers(pko.child("Свойства")) - {id(node) for node in (pks, *ancestors)}
+    if others:
+        places.append(f"другие свойства ПКО: {len(others)}")
+    return f". Влияние обработчиков не проверено: {'; '.join(places)}" if places else ""
+
+
+def _with_handlers(container: Node | None) -> set[int]:
+    """Включённые ПКС и группы с непустыми обработчиками на всех уровнях."""
+    found: set[int] = set()
+    for item in container.items if container is not None else ():
+        if not _disabled(item):
+            found |= {id(item)} if handler_events(item) else set()
+            found |= _with_handlers(item) if item.is_group else set()
+    return found
 
 
 def _has_handlers(pks: Node) -> bool:
@@ -758,26 +868,40 @@ def unreachable_pko_codes(rules: ExchangeRules, graph: CallGraph | None = None) 
     return found
 
 
-def ref_only_pko_codes(rules: ExchangeRules, graph: CallGraph | None = None) -> set[str]:
-    """Коды ПКО, которые `structure.pko_ref_only` считает достижимыми только ссылкой."""
-    graph = graph or build_call_graph(rules)
-    references = {code.casefold(): linked for code, linked in _pks_references(rules, graph).items()}
-    whole = {edge.target.casefold() for edge in graph.edges if edge.whole and edge.target}
-    found: set[str] = set()
+def _linked_objects(rules: ExchangeRules, graph: CallGraph) -> dict[str, Mode]:
+    """ПКО ссылочного типа, до которых доходит ПКС, и их режим по всем вызовам."""
+    linked = {code.strip().casefold() for code in _pks_references(rules, graph)}
+    found: dict[str, Mode] = {}
     for pko in rules.pko():
-        if _disabled(pko):
-            continue
-        source = str(pko.get(SOURCE)).strip()
-        if not source.startswith(_OBJECT_REF_PREFIXES):
+        if _disabled(pko) or not str(pko.get(SOURCE)).strip().startswith(_OBJECT_REF_PREFIXES):
             continue
         code = rule_code(pko.code)
-        if not code or code.casefold() in whole:
-            continue
-        linked = references.get(code.casefold(), [])
-        if not linked or any(item.exports_whole for item in linked):
-            continue
-        found.add(code)
+        if code and code.strip().casefold() in linked:
+            found[code] = graph.modes[code.strip().casefold()]
     return found
+
+
+def ref_only_pko_codes(rules: ExchangeRules, graph: CallGraph | None = None) -> set[str]:
+    """Коды ПКО, которые доказанно уходят только ссылкой: все вызовы просят узел «Ссылка»."""
+    graph = graph or build_call_graph(rules)
+    return {
+        code
+        for code, mode in _linked_objects(rules, graph).items()
+        if mode.variants == {"reference"}
+    }
+
+
+def unproven_pko_codes(rules: ExchangeRules, graph: CallGraph | None = None) -> dict[str, str]:
+    """ПКО, о которых не видно, уйдут ли они целиком: код → причина.
+
+    Ветка, где объект запрошен целиком, сомнений не оставляет: остальные ПКС на ней исполняются.
+    """
+    graph = graph or build_call_graph(rules)
+    return {
+        code: mode.reason
+        for code, mode in _linked_objects(rules, graph).items()
+        if "unread" in mode.variants and "whole" not in mode.variants
+    }
 
 
 def ref_only_pko_addresses(
@@ -796,6 +920,7 @@ def _check_unreachable_pko(context: _Context) -> None:
     Исполнитель берёт ПКО из ПВД, по коду у свойства или подбором по типу значения
     (БСП:13131–13161). Статический Тип ПКС уже учтён графом; вычисляемый тип без
     описания ещё неизвестен, поэтому это предупреждение.
+    Отказ в обработчиках самого ПКО при любом вызове — тот же итог с другой причиной.
     Пустой источник — выгрузка из обработчиков. ПКО с Отключить исключаются из этого
     предупреждения для совместимости; загрузчик сам атрибут не читает (БСП:5667–5860).
     От загруженных структур не зависит.
@@ -805,15 +930,54 @@ def _check_unreachable_pko(context: _Context) -> None:
     for pko in context.rules.pko():
         if rule_code(pko.code) not in unreachable:
             continue
+        refused = context.graph.refused.get(pko.code.strip().casefold())
+        if refused is not None:
+            context.report.warning(
+                "structure.pko_unreachable", rule_address(pko), refused_message(pko.code, refused)
+            )
+            continue
+        cut = next(
+            (
+                f". Ссылка из «{edge.address}» до вызова не доходит: {edge.mode.reason}"
+                for edge in context.graph.edges
+                if edge.target.casefold() == pko.code.casefold()
+            ),
+            "",
+        )
+        if doubt := context.graph.unreachable_doubt(pko.code):
+            context.report.warning(
+                "structure.pko_unreachable",
+                rule_address(pko),
+                f"ПКО «{pko.code}» явно не вызывается ни из ПВД, ни из ПКС{cut}; вызвать может"
+                f" только то, чего из правил не видно: {doubt}. Иначе проверьте состав плана"
+                " обмена (structure_plan_content) и добавьте ПВД или ссылку из ПКС",
+            )
+            continue
         context.report.warning(
             "structure.pko_unreachable",
             rule_address(pko),
             f"ПКО «{pko.code}» не вызывается ни из ПВД, ни из ПКС: проверьте состав"
-            " плана обмена (structure_plan_content) и добавьте ПВД или ссылку из ПКС",
+            f" плана обмена (structure_plan_content) и добавьте ПВД или ссылку из ПКС{cut}",
         )
 
 
-def _ref_only_message(code: str, addresses: str, mode_hint: str) -> str:
+def refused_message(code: str, reason: str) -> str:
+    """ПКО вызывают, но выгрузку отменяет оно само: совет добавить ПВД здесь неверен."""
+    return (
+        f"ПКО «{code}» ничего не выгружает: его обработчики ставят «Отказ = Истина» при любом"
+        f" вызове ({reason.removeprefix(REFUSED)}). Если выгрузка отключена намеренно, замечание"
+        " можно не учитывать."
+    )
+
+
+def _ref_only_message(code: str, addresses: str, mode_hint: str, forced: bool = False) -> str:
+    if forced:
+        return (
+            f"ПКО «{code}» уходит только ссылкой: его обработчики до выгрузки объекта ставят"
+            " ТолькоПолучитьУзелСсылки или ВсеОбъектыВыгружены = Истина при любом вызове"
+            f" (ссылаются {addresses}) — в сообщение уходят только свойства поиска, остальные ПКС"
+            " этого ПКО не исполняются. Если так задумано, замечание можно не учитывать."
+        )
     return (
         f"ПКО «{code}» достижим только ссылкой: ПВД на него нет, ПКС {addresses} выгружают"
         " значение без ВыгрузитьОбъект = Истина — в сообщение уходят только свойства поиска,"
@@ -931,8 +1095,8 @@ def _check_ref_only_pko(context: _Context) -> None:
 
     ПКС по умолчанию ставит выгрузку ссылкой (БСП:12784, БСП:12822): в сообщение попадает
     узел `<Ссылка>` со свойствами поиска, остальные ПКС этого ПКО не исполняются
-    (БСП:13170-13196). Целиком объект уходит, если `ПередВыгрузкой` ссылающейся ПКС ставит
-    `ВыгрузитьОбъект = Истина` (БСП:12924, БСП:12949) или граф содержит вызов целого объекта.
+    (БСП:13170-13196). Режим каждого вызова считает граф (`handler_flow`): обработчики ПКС, явный
+    вызов и обработчики самого ПКО. Не видно режима — пропуск с местом, а не замечание.
 
     Ещё один путь — режим выгрузки узла. Если у объекта есть ПРО с непустым реквизитом режима
     выгрузки, а на узле в этом реквизите «Выгружать при необходимости» или пусто
@@ -949,13 +1113,26 @@ def _check_ref_only_pko(context: _Context) -> None:
     ref_only = ref_only_pko_codes(context.rules, context.graph)
     registration = context.registration
     modes = export_mode_pro(registration) if registration is not None else {}
+    unproven = unproven_pko_codes(context.rules, context.graph)
     for pko in context.rules.pko():
         code = rule_code(pko.code)
+        if code in unproven:
+            context.report.skip(
+                "structure.pko_ref_only",
+                f"{rule_address(pko)}: не видно, уходит ли объект целиком, — {unproven[code]}",
+            )
+            continue
         if code not in ref_only:
             continue
         linked = references.get(code, [])
         shown = ", ".join(item.address for item in linked[:_REF_ONLY_SHOWN])
         address = rule_address(pko)
+        if not context.graph.flow.through(pko, WHOLE).variants - {"reference"}:
+            # Режим узла спрашивают до этих обработчиков, и он их не отменяет (БСП381:12506–12541).
+            context.report.warning(
+                "structure.pko_ref_only", address, _ref_only_message(pko.code, shown, "", True)
+            )
+            continue
         if registration is None:
             context.report.warning(
                 "structure.pko_ref_only", address, _ref_only_message(pko.code, shown, _MODE_UNKNOWN)

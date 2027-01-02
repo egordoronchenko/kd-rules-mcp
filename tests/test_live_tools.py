@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import re
+import sqlite3
 import zipfile
 from pathlib import Path
 
@@ -15,6 +16,12 @@ from mcp.client import Client
 from kd_rules_mcp.errors import LiveBaseRefusedError, LiveStageError, PreviewMismatchError
 from kd_rules_mcp.server import create_server, error_payload
 from kd_rules_mcp.service import Kd2Service, Settings
+from kd_rules_mcp.structures.db import SCHEMA
+from kd_rules_mcp.validation.rules_plan import plan_clues, resolve_plans
+from tests.test_rules_plan import RULES as REFUSING_RULES
+from tests.test_rules_plan import load_plans, plan_reason
+
+pytestmark = pytest.mark.usefixtures("connected_inputs")
 
 DATA = Path(__file__).parent / "data"
 FORBIDDEN = (
@@ -338,6 +345,16 @@ def test_status_readonly(setup):
     assert service.live_status("source.sandbox")["plans"][0]["plan"] == "План"
 
 
+def _plan_side(*names: str) -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(SCHEMA)
+    connection.executemany(
+        "INSERT INTO objects (kind, name, type_name) VALUES ('ПланОбмена', ?, '')",
+        [(name,) for name in names],
+    )
+    return connection
+
+
 def test_dump_paths_usable_in_diff(setup):
     service, source, _, _ = setup
     source.readonly = True
@@ -348,6 +365,30 @@ def test_dump_paths_usable_in_diff(setup):
     diff = service.rules_diff(path, str(DATA / "exchange_rules.xml"), False, False, None, 0, 50)
     assert diff["summary"] == {}
     assert ".live" in Path(path).parts and Path(result["protocol_path"]).is_file()
+    # Папка снятых правил названа планом: по ней его узнаёт rules_validate, и после перезапуска.
+    assert Path(path).parent == Path(result["folder"]) == Path(result["run_path"], "rules", "План")
+    assert resolve_plans(plan_clues(rules_path=path), (_plan_side("План", "Другой"),))[0].name == (
+        "План"
+    )
+
+
+def test_dumped_rules_are_validated_by_their_plan(setup):
+    """Снятые правила помнят план: проверка по составу плана идёт и после повторного открытия."""
+    service, source, _, _ = setup
+    source.rules["exchange"] = REFUSING_RULES.encode()
+    load_plans(service, "План", "Другой")
+    path = service.live_rules_dump("source.sandbox", "План")["files"][0]["path"]
+    for current in (service, service, Kd2Service(service.settings)):
+        project = current.rules_open(path)["project_id"]
+        view = current.rules_validate(project, "s", None, None, None, 0, 50)
+        assert view["exchange_plan"]["source"] == {"name": "План", "from": "folder"}
+        assert plan_reason(view) is None
+        current.rules_close(project)
+    # Тот же файл вне папки плана: какой из двух планов его, не видно, и проверка пропущена.
+    other = Path(service.settings.workspace, "ExchangeRules.xml")
+    other.write_bytes(Path(path).read_bytes())
+    project = service.rules_open(str(other))["project_id"]
+    assert plan_reason(service.rules_validate(project, "s", None, None, None, 0, 50))
 
 
 def test_dump_open_returns_projects_for_diff(setup):

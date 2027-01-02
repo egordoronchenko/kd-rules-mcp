@@ -13,6 +13,8 @@ from kd_rules_mcp.validation.ed_chain import ChainView
 from kd_rules_mcp.validation.ed_pair import validate_pair
 from tests.test_ed_profile import BASE, DATA, document
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 _POD = """Процедура ДобавитьПОД_Тест(ПравилаОбработкиДанных)
     ПравилоОбработки = ПравилаОбработкиДанных.Добавить();
     ПравилоОбработки.Имя = "Тест";

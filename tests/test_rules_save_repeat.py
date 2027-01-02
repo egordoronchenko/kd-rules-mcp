@@ -11,6 +11,8 @@ from kd_rules_mcp.kd2.rules_io import load_rules
 from kd_rules_mcp.service import Kd2Service, Settings
 from tests.test_rules_io import as_file
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data"
 _DATE_TAG = "ДатаВремяСоздания".encode()
 _DATE = re.compile(b"(<" + _DATE_TAG + b">)[^<]*(</" + _DATE_TAG + b">)")

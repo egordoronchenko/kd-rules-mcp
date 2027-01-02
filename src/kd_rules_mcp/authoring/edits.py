@@ -74,6 +74,7 @@ from kd_rules_mcp.validation.address import (
     side_name,
     walk_pks,
 )
+from kd_rules_mcp.validation.handlers import CONVERSION_KIND
 from kd_rules_mcp.validation.report import Level, ValidationReport
 from kd_rules_mcp.validation.structure import (
     SOURCE,
@@ -114,7 +115,6 @@ _SYNC_DEFAULT_NOTE = (
 )
 
 # События конвертации — одно правило на файл, ключ пустой или `Конвертация`.
-CONVERSION_KIND = "conversion"
 # Реквизиты заголовка: rule_update вида conversion их не меняет.
 _CONVERSION_HEADER = frozenset(
     {
@@ -200,6 +200,8 @@ class EditResult:
     unresolved: list[str] = field(default_factory=list)
     # Созданные выключенные ПКС (свойство приёмника без пары).
     disabled: list[str] = field(default_factory=list)
+    # Включённые ПКС, у которых приёмник короче источника: «Код: строка 11 → 9», ключи первыми.
+    shorter: list[str] = field(default_factory=list)
     # Только групповая правка: изменённые поля снимка, `{"old", "new"}`.
     changes: dict[str, dict[str, Scalar | None]] = field(default_factory=dict)
 
@@ -915,6 +917,8 @@ def _fill_pko_properties(
     properties = Node.new("pks_list", "Свойства")
     node.children["Свойства"] = properties
     _fill_properties(properties, candidates, rules, "", result)
+    if result.shorter:
+        result.warnings.append(_shorter_note(result.shorter))
 
 
 def _reject_batch_pko_fields(fields: Mapping[str, FieldValue] | None) -> None:
@@ -1249,7 +1253,8 @@ def _tag(kind_name: str) -> str:
         return _TOP[kind_name][1]
     if kind_name in _NESTED_TAGS:
         return _NESTED_TAGS[kind_name]
-    raise RuleEditError(f"Неизвестный вид правила «{kind_name}»")
+    allowed = ", ".join((*_TOP, *_NESTED_TAGS, CONVERSION_KIND))
+    raise RuleEditError(f"Неизвестный вид правила «{kind_name}»; допустимые: {allowed}")
 
 
 def _require_key(kind_name: str, key: str) -> None:
@@ -1964,7 +1969,7 @@ def _apply_structure(
 
 
 def _structure_messages(report: ValidationReport) -> list[str]:
-    """Строки предупреждений. Ошибки — `DanglingReferenceError` с идентификатором проверки.
+    """Предупреждения и сведения. Ошибки — `DanglingReferenceError` с идентификатором проверки.
 
     `structure.pko_missing` при правке понижается до предупреждения: ПКО ссылочного типа
     агент часто создаёт следующим вызовом, а отказ ломал бы добавление реквизита в уже
@@ -1974,7 +1979,7 @@ def _structure_messages(report: ValidationReport) -> list[str]:
     errors: list[str] = []
     for issue in report.issues:
         line = f"{issue.check}: {issue.message}"
-        if issue.level is Level.WARNING or issue.check == "structure.pko_missing":
+        if issue.level in (Level.WARNING, Level.INFO) or issue.check == "structure.pko_missing":
             warnings.append(line)
         else:
             errors.append(line)
@@ -2092,9 +2097,31 @@ def _fill_properties(
         code = _conversion_code(rules, candidate.source, target, path, result)
         if code:
             node.values["КодПравилаКонвертации"] = code
+        elif not group and candidate.shorter:
+            line = f"{path}: {candidate.shorter}"
+            if path.casefold() in _KEY_NAMES:
+                result.shorter.insert(0, line)
+            else:
+                result.shorter.append(line)
         container.items.append(node)
         if group:
             _fill_properties(node, list(candidate.children), rules, f"{path}/", result)
+
+
+# Стандартные реквизиты, которыми чаще всего ищут: поиск по обрезанному ключу даёт дубль.
+_KEY_NAMES = frozenset({"код", "номер", "наименование"})
+_SHORTER_LISTED = 10
+
+
+def _shorter_note(shorter: list[str]) -> str:
+    listed = "; ".join(shorter[:_SHORTER_LISTED])
+    if (more := len(shorter) - _SHORTER_LISTED) > 0:
+        listed += f"; и ещё {more}"
+    return (
+        f"Приёмник короче источника — {listed}. Значение, которое не поместилось, запишется"
+        " изменённым, а поиск по такому полю объект не найдёт. Решите: передавать как есть,"
+        " искать по другому ключу или сократить значение обработчиком"
+    )
 
 
 def _is_group(candidate: Candidate) -> bool:

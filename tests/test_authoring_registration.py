@@ -29,6 +29,8 @@ from kd_rules_mcp.structures.store import StructureStore
 from kd_rules_mcp.validation.format import check_format
 from kd_rules_mcp.validation.registration import check_registration
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DUMP = Path(__file__).parent / "data" / "registration" / "dump"
 WHEN = datetime(2026, 9, 27, 8, 0, 0)
 RULE_ID = "00000000-0000-0000-0000-000000000064"

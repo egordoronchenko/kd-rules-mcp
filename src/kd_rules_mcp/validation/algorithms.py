@@ -32,6 +32,7 @@ from enum import Enum
 from kd_rules_mcp.kd2.bsl_text import bsl_code
 from kd_rules_mcp.kd2.model import ExchangeRules, Node, RegistrationRules
 from kd_rules_mcp.validation.address import rule_address
+from kd_rules_mcp.validation.handler_flow import live_code
 from kd_rules_mcp.validation.handlers import ALGORITHM_EVENT, collect_handlers
 from kd_rules_mcp.validation.report import Issue, Level, ValidationReport
 from kd_rules_mcp.validation.structure import (
@@ -140,7 +141,7 @@ def _soften_ref_only_load(
 def references(text: str) -> list[str]:
     """Имена алгоритмов из `Алгоритмы.Имя` в порядке первого появления."""
     found: dict[str, str] = {}
-    for match in _REFERENCE.finditer(bsl_code(text)):
+    for match in _REFERENCE.finditer(bsl_code(live_code(text))):
         found.setdefault(match.group(1).casefold(), match.group(1))
     return list(found.values())
 

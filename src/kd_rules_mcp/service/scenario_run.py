@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from kd_rules_mcp.errors import LiveError, LiveParseError, LiveStageError
 from kd_rules_mcp.live.access import LiveAccess
 from kd_rules_mcp.live.codegen import record
+from kd_rules_mcp.live.compare import ROW_SECTIONS, SECTIONS
 from kd_rules_mcp.live.response import short_error
 from kd_rules_mcp.live.runs import CLEANUP_STAGE, LiveRun, execute
 from kd_rules_mcp.live.scenario import (
@@ -45,7 +46,7 @@ from kd_rules_mcp.live.scenario_checks import (
 )
 from kd_rules_mcp.service.compare_read import Task, compare_read
 from kd_rules_mcp.service.live import _node_ready
-from kd_rules_mcp.service.live_compare import compare_doubts, downgrade_key_only
+from kd_rules_mcp.service.live_compare import compare_doubts, downgrade_key_only, whole_queries
 from kd_rules_mcp.service.scenario_finish import (
     Facts,
     State,
@@ -75,7 +76,6 @@ if TYPE_CHECKING:
 
 _Left = tuple[list[Found] | None, Observed | None, dict[str, Any]]
 """Запись источника, записи приёмника (`None` — не прочитаны) и то же для ответа."""
-_DIFFERENCES = ("only_source", "only_target", "duplicates", "rows", "ambiguous", "no_rows")
 
 
 class _Stop(Exception):
@@ -470,9 +470,9 @@ class ScenarioRunner:
         )
 
         def compare() -> Any:
-            doubts = compare_doubts((queries.source, queries.target), queries)
-            plan = self.scenario.plan
-            task = Task(queries.key, None, queries.row_key, doubts, queries, plan)
+            doubts, plan = compare_doubts(queries), self.scenario.plan
+            whole = whole_queries(queries.source, queries.target)
+            task = Task(queries.key, None, queries.row_key, doubts, queries, plan, whole)
             result, links = compare_read(sides, task, self.bases)
             if not wanted.table:
                 downgrade_key_only(result, queries)
@@ -490,7 +490,9 @@ class ScenarioRunner:
                 row["notes"] = notes
             row["counts"] = result.counts
             row["differences"] = {
-                name: getattr(result, name) for name in _DIFFERENCES if getattr(result, name)
+                name: getattr(result, name)
+                for name in (*SECTIONS, *ROW_SECTIONS)
+                if getattr(result, name)
             }
         return row
 

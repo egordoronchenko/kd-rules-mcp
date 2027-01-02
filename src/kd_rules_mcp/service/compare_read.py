@@ -9,7 +9,14 @@ from typing import Any
 from kd_rules_mcp.errors import LiveCodeError, LiveError, LiveParseError
 from kd_rules_mcp.live.access import LiveAccess
 from kd_rules_mcp.live.codegen.compare import mapping_code, own_nodes_code
-from kd_rules_mcp.live.compare import Comparison, EnumRules, Side, compare_sides, parse_side
+from kd_rules_mcp.live.compare import (
+    WHOLE,
+    Comparison,
+    EnumRules,
+    Side,
+    compare_sides,
+    parse_side,
+)
 from kd_rules_mcp.live.compare_rows import compare_rows, proof_counts
 from kd_rules_mcp.live.compare_rules import PkoQueries
 from kd_rules_mcp.live.related import Links
@@ -29,6 +36,8 @@ class Task:
     built: PkoQueries | None = None
     plan: str = ""
     """План обмена, если он известен (сценарий): соответствия других планов не при чём."""
+    whole: tuple[bool, bool] = WHOLE
+    """Весь ли ответ запроса прочитан: `False` — в запросе есть `ПЕРВЫЕ`."""
 
 
 def read_rows(
@@ -62,7 +71,17 @@ def compare_read(
 
     def once() -> Comparison:
         if task.row_key is None:
-            return compare_sides(source, other, task.key, task.fields, enums, task.doubts, links)
+            return compare_sides(
+                source,
+                other,
+                task.key,
+                task.fields,
+                enums,
+                task.doubts,
+                links,
+                task.whole,
+                live=True,
+            )
         return compare_rows(
             source,
             other,
@@ -74,6 +93,8 @@ def compare_read(
             links,
             built.owner if built is not None else "",
             built is not None and built.same_owner,
+            task.whole,
+            live=True,
         )
 
     result = once()

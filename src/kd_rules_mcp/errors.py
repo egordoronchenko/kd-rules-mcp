@@ -82,6 +82,16 @@ class ScenarioFormatError(Kd2Error):
         self.details: dict[str, Any] = {"path": path, "reason": reason}
 
 
+class SampleFormatError(Kd2Error):
+    """Passed records or a sample file cannot be read; side, record and column name the place."""
+
+    code = "sample_format"
+
+    def __init__(self, message: str, details: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.details = details
+
+
 class EdAuthoringPreconditionError(Kd2Error):
     """Authoring preconditions failed; see failures and summary."""
 

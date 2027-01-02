@@ -28,6 +28,8 @@ from tests.test_service_ed_writer import (
 from tests.test_service_ed_writer import writer_setup as writer_setup
 from tests.test_service_registration_retarget import setup as registration_setup
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/xmldump/user-extension"
 PLAN = "ПланФормата"
 CONTENT = f"ExchangePlans/{PLAN}/Ext/Content.xml"
@@ -241,7 +243,7 @@ def configure(service, base, extension):
         "utf-8",
     )
     service.settings.projects_file = catalog
-    service.settings.project_dirs = {"sample": base.parent}
+    service.settings.project_dirs |= {"sample": base.parent}
 
 
 @pytest.mark.parametrize("included_extensions", [False, True])

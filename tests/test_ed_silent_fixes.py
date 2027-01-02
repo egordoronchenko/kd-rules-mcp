@@ -15,6 +15,8 @@ from kd_rules_mcp.service import Kd2Service, Settings
 from kd_rules_mcp.validation.ed_interface import validate_interface
 from kd_rules_mcp.validation.ed_links import validate_links
 
+pytestmark = pytest.mark.usefixtures("connected_inputs")
+
 DATA = Path(__file__).parent / "data/ed"
 # В фикстуре v2 есть одна намеренная ручная вставка; без неё модуль читается полностью.
 V2 = (

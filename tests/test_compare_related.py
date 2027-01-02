@@ -289,6 +289,14 @@ def test_steps_group_flag(group_flag, other, status):
     assert asked(make(rule, ("s", "btrue"), ("s", "btrue"))).reason == "search_empty"
 
 
+@pytest.mark.parametrize("left", ["s", "s1", "z"])
+def test_steps_field_absent_in_target_is_not_found(left):
+    """NULL приёмника (у группы нет ИНН) поиск не находит даже по пустому значению."""
+    rule = LinkRule(TYPES[0], TYPES[1], False, True, fields=(field_rule(), field_rule("ИНН", "и1")))
+    assert asked(make(rule, ("s1", left), ("s1", "z"))).status == "uncertain"
+    assert asked(make(rule, ("s1", "z"), ("s1", "s"))).status == "equal"
+
+
 @pytest.mark.parametrize(
     ("left", "right"), list(product(("s1", "s0001", "s12345", "s2"), repeat=2))
 )
